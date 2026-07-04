@@ -760,7 +760,7 @@ CUSTOMER_HTML = """
                     <button id="theme-toggle-btn" onclick="toggleThemeMenu(event)" class="relative z-20 w-8 h-8 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-400 active:scale-90 transition-transform shadow-md">
                         <i class="fas fa-palette"></i>
                     </button>
-                    <div id="theme-circles" class="absolute right-10 flex gap-2 items-center opacity-0 pointer-events-none translate-x-4 transition-all duration-300 ease-out z-10 p-2 rounded-xl bg-zinc-950/80 backdrop-blur-sm border border-zinc-800 overflow-x-auto max-w-[200px] hide-scroll">
+                    <div id="theme-circles" class="absolute right-10 flex gap-2 items-center flex-wrap opacity-0 pointer-events-none translate-x-4 transition-all duration-300 ease-out z-10 p-2 rounded-xl bg-zinc-950/80 backdrop-blur-sm border border-zinc-800 w-[240px]">
                         <button onclick="setTheme('dark')" class="shrink-0 w-7 h-7 rounded-full bg-[#09090b] border-2 border-[#27272a] hover:scale-110"></button>
                         <button onclick="setTheme('light')" class="shrink-0 w-7 h-7 rounded-full bg-[#f8fafc] border-2 border-[#e2e8f0] hover:scale-110"></button>
                         <button onclick="setTheme('wood')" class="shrink-0 w-7 h-7 rounded-full bg-[#292524] border-2 border-[#d97706] hover:scale-110"></button>
