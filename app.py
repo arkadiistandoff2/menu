@@ -131,7 +131,7 @@ def handle_admin_init():
     socketio.emit('analytics_sync', calculate_dashboard_stats(), room='admins')
 
 def ask_gemini_api(prompt, keys_list):
-    url = "https://generativelanguage.googleapis.com/v1/models/gemini-2.5-flash:generateContent"
+    url = "https://generativelanguage.googleapis.com/v1/models/gemini-2.0-flash:generateContent"
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
     
     last_error = None
