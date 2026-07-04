@@ -779,7 +779,7 @@ CUSTOMER_HTML = """
             </div>
         </div>
         
-        <div class="flex space-x-2 overflow-x-auto hide-scroll py-2 mb-3 sticky top-[64px] z-30 bg-zinc-950/90 backdrop-blur-md -mx-3 px-3 border-b border-zinc-900" id="category-bar"></div>
+        <div class="flex space-x-2 overflow-x-auto hide-scroll py-2 mb-3 sticky top-[64px] z-30 bg-[var(--bg-header)] backdrop-blur-md -mx-3 px-3 border-b border-zinc-900" id="category-bar"></div>
         
         <div class="grid grid-cols-2 gap-3" id="menu-grid"></div>
     </main>
