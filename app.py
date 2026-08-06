@@ -131,8 +131,12 @@ def handle_admin_init():
     socketio.emit('analytics_sync', calculate_dashboard_stats(), room='admins')
 
 def ask_gemini_api(prompt, keys_list):
+    # Витягуємо налаштування безпосередньо з бази всередині функції
+    settings = db.settings.find_one({"_id": "system"}) or {}
+    model_name = settings.get("gemini_model", "gemini-1.5-flash")
     
-    url = "https://generativelanguage.googleapis.com/v1/models/gemini-1.5-flash:generateContent"
+    # Використовуємо v1beta та динамічну назву моделі
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     payload = {"contents": [{"parts": [{"text": prompt}]}]}
     
     last_error = None
@@ -144,13 +148,17 @@ def ask_gemini_api(prompt, keys_list):
             with urllib.request.urlopen(req) as response:
                 res_data = json.loads(response.read().decode())
                 return res_data['candidates'][0]['content']['parts'][0]['text']
+        except urllib.error.HTTPError as e:
+            error_msg = e.read().decode('utf-8')
+            print(f"Gemini token {k[:5]}... failed: HTTP {e.code} - {error_msg}")
+            last_error = f"HTTP {e.code}"
+            continue
         except Exception as e:
             print(f"Gemini token {k[:5]}... failed: {e}")
             last_error = e
             continue
             
     raise Exception(f"Усі доступні токени не спрацювали. Помилка: {last_error}")
-
 def get_active_gemini_keys():
     settings = db.settings.find_one({"_id": "system"}) or {}
     api_keys = settings.get('api_keys', [])
@@ -485,6 +493,7 @@ def handle_admin_save_settings(data):
     if session.get('role') == 'master':
         db.settings.update_one({"_id": "system"}, {"$set": {
             "gemini_enabled": data.get("gemini_enabled", False),
+            "gemini_model": data.get("gemini_model", "gemini-1.5-flash"), # <-- Додали цей рядок
             "api_keys": data.get("api_keys", []),
             "gemini_autoreply": data.get("gemini_autoreply", False),
             "gemini_access_menu": data.get("gemini_access_menu", True),
@@ -1514,6 +1523,14 @@ ADMIN_HTML = """
                     <label class="flex items-center gap-3 cursor-pointer">
                         <input type="checkbox" id="setting-gemini-enabled" class="rounded bg-zinc-950 border-zinc-700 text-indigo-600 focus:ring-0 w-4 h-4" {% if settings.gemini_enabled %}checked{% endif %}>
                         <span class="text-xs font-bold text-zinc-300">Увімкнути AI Функціонал</span>
+                        <div class="mb-3 mt-3">
+    <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Активна Модель Gemini</label>
+    <select id="setting-gemini-model" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 text-zinc-200 text-xs focus:outline-none focus:border-indigo-500">
+        <option value="gemini-1.5-flash" {% if settings.gemini_model == 'gemini-1.5-flash' or not settings.gemini_model %}selected{% endif %}>Gemini 1.5 Flash (Швидка та дешева)</option>
+        <option value="gemini-1.5-pro" {% if settings.gemini_model == 'gemini-1.5-pro' %}selected{% endif %}>Gemini 1.5 Pro (Потужна та розумна)</option>
+        <option value="gemini-1.0-pro" {% if settings.gemini_model == 'gemini-1.0-pro' %}selected{% endif %}>Gemini 1.0 Pro (Базова)</option>
+    </select>
+</div>
                     </label>
                     <label class="flex items-center gap-2 cursor-pointer">
                         <input type="checkbox" id="setting-gemini-autoreply" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500 focus:ring-0 w-4 h-4" {% if settings.gemini_autoreply %}checked{% endif %}>
@@ -2220,6 +2237,7 @@ ADMIN_HTML = """
         function saveSystemSettings() {
             socket.emit('admin_save_settings', {
                 gemini_enabled: document.getElementById('setting-gemini-enabled').checked,
+                gemini_model: document.getElementById('setting-gemini-model').value,
                 api_keys: systemApiKeys,
                 gemini_autoreply: document.getElementById('setting-gemini-autoreply').checked,
                 gemini_access_menu: document.getElementById('gemini-acc-menu').checked,
