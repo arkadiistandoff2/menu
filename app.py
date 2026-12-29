@@ -59,6 +59,9 @@ except Exception as e:
 
 active_devices = {}
 active_waiter_calls = {}
+# Ізольована пам'ять ШІ-офіціанта: ключ = "{table}:{uuid}", значення = список останніх повідомлень (до 20 = 10 діалогів)
+client_ai_memories = {}
+MAX_AI_MEMORY_MESSAGES = 20
 
 # ==============================================================================
 # 2. ДОПОМІЖНІ ФУНКЦІЇ
@@ -102,6 +105,9 @@ def get_all_orders():
 def get_all_reviews(): 
     return [serialize_doc(r) for r in db.reviews.find().sort("timestamp", -1)]
 
+def get_all_ai_notes():
+    return [serialize_doc(n) for n in db.ai_notes.find().sort("timestamp", -1).limit(100)]
+
 def get_archive_data():
     orders = [serialize_doc(o) for o in db.orders.find({"status": "Закрито"}).sort("timestamp", -1)]
     devices = [serialize_doc(d) for d in db.device_archive.find().sort("last_seen", -1)]
@@ -140,9 +146,60 @@ def handle_admin_init():
     socketio.emit('menu_sync', get_all_menu())
     socketio.emit('orders_sync', get_all_orders(), room='admins')
     socketio.emit('reviews_sync', get_all_reviews(), room='admins')
+    socketio.emit('ai_notes_sync', get_all_ai_notes(), room='admins')
     socketio.emit('devices_sync', active_devices, room='admins')
     socketio.emit('archive_sync', get_archive_data(), room='admins')
     socketio.emit('analytics_sync', calculate_dashboard_stats(), room='admins')
+
+def create_order_record(uuid, items, table, is_takeaway=False, comment='', source='customer'):
+    last_order = db.orders.find_one(sort=[('order_number', -1)])
+    order_num = 1
+    if last_order and 'order_number' in last_order:
+        order_num = last_order['order_number'] + 1
+
+    total_price = sum(float(i.get('price', 0)) * int(i.get('qty', 1)) for i in items)
+    order_data = {
+        'order_number': order_num,
+        'client_uuid': uuid or 'unknown',
+        'items': items,
+        'total_price': total_price,
+        'table': str(table or 'Самовивіз'),
+        'is_takeaway': bool(is_takeaway),
+        'comment': (comment or '').strip(),
+        'source': source,
+        'status': 'pending',
+        'timestamp': get_kyiv_time(),
+        'time_str': get_kyiv_time_str()
+    }
+    db.orders.insert_one(order_data)
+    socketio.emit('orders_sync', get_all_orders(), room='admins')
+    socketio.emit('archive_sync', get_archive_data(), room='admins')
+    socketio.emit('analytics_sync', calculate_dashboard_stats(), room='admins')
+    return order_data
+
+def get_client_memory_key(table, uuid):
+    safe_table = re.sub(r'[^a-zA-Z0-9_-]', '', str(table or 'takeaway')) or 'takeaway'
+    safe_uuid = re.sub(r'[^a-zA-Z0-9_-]', '', str(uuid or 'anon')) or 'anon'
+    return f"{safe_table}:{safe_uuid}"
+
+def append_client_memory(mem_key, role, text):
+    history = client_ai_memories.setdefault(mem_key, [])
+    history.append({"role": role, "text": text})
+    if len(history) > MAX_AI_MEMORY_MESSAGES:
+        client_ai_memories[mem_key] = history[-MAX_AI_MEMORY_MESSAGES:]
+
+def extract_json_tag(text, tag_name):
+    pattern = rf"\[\s*{re.escape(tag_name)}\s*:\s*(\{{.*?\}})\s*\]"
+    match = re.search(pattern, text, flags=re.DOTALL | re.IGNORECASE)
+    if not match:
+        return None, text
+    raw_json = match.group(1)
+    cleaned = (text[:match.start()] + text[match.end():]).strip()
+    try:
+        parsed = json.loads(raw_json)
+        return parsed, cleaned
+    except Exception:
+        return None, cleaned
 
 # ==============================================================================
 # 2.1. АДАПТЕР ШІ: GEMMA 4 & GEMINI (GOOGLE AI STUDIO API)
@@ -240,7 +297,6 @@ def extract_model_text(res_data, plain_text=False):
     finish_reason = cand.get("finishReason", "")
     parts = ((cand.get("content") or {}).get("parts")) or []
 
-    # Відфільтровуємо службові частини з роздумами (Gemma 4 / Gemini 3-4)
     text_chunks = []
     for part in parts:
         if not isinstance(part, dict):
@@ -252,8 +308,6 @@ def extract_model_text(res_data, plain_text=False):
             text_chunks.append(t)
 
     text = "".join(text_chunks).strip()
-
-    # Страховочне очищення тегів роздумів, якщо модель повернула їх у тексті
     text = re.sub(r"<\|channel>thought.*?<channel\|>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<(?:thought|thinking)>.*?</(?:thought|thinking)>", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = text.strip()
@@ -271,7 +325,6 @@ def extract_model_text(res_data, plain_text=False):
     return text
 
 def clean_plain_text(text):
-    # Прибираємо зайвий markdown для коротких відповідей (відгуки, промо, чат гостя, 404)
     t = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
     t = re.sub(r"\*\*(.*?)\*\*", r"\1", t)
     t = re.sub(r"__(.*?)__", r"\1", t)
@@ -297,9 +350,6 @@ def _build_generate_payload(model_name, prompt, system_instruction=None, max_out
     if system_instruction and not merge_system:
         payload["systemInstruction"] = {"parts": [{"text": system_instruction.strip()}]}
 
-    # Gemma 4 підтримує temperature та НЕ потребує thinkingBudget/thinkingLevel
-    # (REST API для Gemma 4 може відхиляти thinkingBudget/thinkingLevel помилкою 400).
-    # Нові Gemini 3/4 ігнорують temperature, тому не засмічуємо їм payload.
     if is_gemma_model(model_name):
         payload["generationConfig"]["temperature"] = 0.5 if temperature is None else temperature
     elif temperature is not None and model_name.startswith("gemini-2"):
@@ -352,8 +402,6 @@ def _call_single_model(model_name, keys_list, prompt, system_instruction=None, m
         if not k:
             continue
 
-        # Спочатку пробуємо стандартний заголовок x-goog-api-key,
-        # для нових ключів AQ. за потреби автоматично повторюємо через ?key=
         auth_modes = [False, True] if k.startswith("AQ.") else [False]
         merge_system = False
 
@@ -380,7 +428,6 @@ def _call_single_model(model_name, keys_list, prompt, system_instruction=None, m
                 last_error = err_detail
                 last_code = e.code
 
-                # Якщо модель не підтримує systemInstruction — пробуємо злити інструкцію в prompt
                 if e.code == 400 and system_instruction and not merge_system and (
                     "system" in err_msg.lower() or "developer instruction" in err_msg.lower()
                 ):
@@ -407,10 +454,8 @@ def _call_single_model(model_name, keys_list, prompt, system_instruction=None, m
                     except Exception as retry_ex:
                         last_error = str(retry_ex)
 
-                # Якщо ключ AQ. повернув 401/400 у заголовку — спробуємо ?key=
                 if use_query_key is False and len(auth_modes) > 1 and e.code in (400, 401):
                     continue
-                # Якщо модель не знайдена (404), інший ключ на тій самій моделі не допоможе
                 if e.code == 404:
                     return None, last_error, last_code
                 break
@@ -472,7 +517,6 @@ def ask_gemini_api(
             return text
 
         errors.append(f"{model_name}: {err}")
-        # Немає сенсу перебирати інші моделі при невірному ключі (401)
         if code == 401:
             break
 
@@ -613,6 +657,7 @@ def export_db():
         'menu': get_all_menu(),
         'orders': get_all_orders(),
         'reviews': get_all_reviews(),
+        'ai_notes': get_all_ai_notes(),
         'devices': get_archive_data()['devices']
     }
     return jsonify(data)
@@ -710,29 +755,15 @@ def handle_call_waiter(data):
 
 @socketio.on('order_create')
 def handle_order_create(data):
-    last_order = db.orders.find_one(sort=[('order_number', -1)])
-    order_num = 1
-    if last_order and 'order_number' in last_order:
-        order_num = last_order['order_number'] + 1
-
-    order_data = {
-        'order_number': order_num,
-        'client_uuid': data.get('uuid', 'unknown'),
-        'items': data.get('items', []),
-        'total_price': float(data.get('total_price', 0)),
-        'table': data.get('table', 'Самовивіз'),
-        'is_takeaway': data.get('is_takeaway', False),
-        'comment': data.get('comment', ''),
-        'status': 'pending',
-        'timestamp': get_kyiv_time(),
-        'time_str': get_kyiv_time_str()
-    }
-    
-    db.orders.insert_one(order_data)
-    socketio.emit('orders_sync', get_all_orders(), room='admins')
-    socketio.emit('archive_sync', get_archive_data(), room='admins')
-    socketio.emit('analytics_sync', calculate_dashboard_stats(), room='admins')
-    return {'status': 'success', 'order_number': order_num}
+    order_data = create_order_record(
+        uuid=data.get('uuid', 'unknown'),
+        items=data.get('items', []),
+        table=data.get('table', 'Самовивіз'),
+        is_takeaway=data.get('is_takeaway', False),
+        comment=data.get('comment', ''),
+        source='customer'
+    )
+    return {'status': 'success', 'order_number': order_data['order_number']}
 
 @socketio.on('order_status_update')
 def handle_order_status_update(data):
@@ -853,12 +884,19 @@ def handle_reviews_delete(data):
         socketio.emit('reviews_sync', get_all_reviews())
         socketio.emit('analytics_sync', calculate_dashboard_stats(), room='admins')
 
+@socketio.on('ai_note_delete')
+def handle_ai_note_delete(data):
+    if session.get('admin_logged'):
+        db.ai_notes.delete_one({"_id": ObjectId(data['id'])})
+        socketio.emit('ai_notes_sync', get_all_ai_notes(), room='admins')
+
 @socketio.on('admin_clear_db')
 def handle_admin_clear_db():
     if session.get('role') == 'master':
         db.menu.delete_many({})
         db.orders.delete_many({})
         db.reviews.delete_many({})
+        db.ai_notes.delete_many({})
         db.device_archive.delete_many({})
         handle_admin_init()
 
@@ -868,6 +906,7 @@ def handle_admin_import_db(data):
         db.menu.delete_many({})
         db.orders.delete_many({})
         db.reviews.delete_many({})
+        db.ai_notes.delete_many({})
         db.device_archive.delete_many({})
         if data.get('menu'): 
             for i in data['menu']: i.pop('_id', None)
@@ -1067,11 +1106,12 @@ def generate_and_send_promo(uuid, item_name):
             
     socketio.emit('client_puppet_action', {'uuid': uuid, 'type': 'promo_text', 'payload': promo_text})
 
-# -- ШІ ДЛЯ КЛІЄНТА (Стильний FAB) --
+# -- ШІ-ОФІЦІАНТ СОФІТЕР AI (ІЗОЛЬОВАНА ПАМ'ЯТЬ, ЗАМОВЛЕННЯ, НОТАТКИ) --
 @socketio.on('chat_client_gemini')
 def handle_chat_client_gemini(data):
     user_msg = (data.get('message') or '').strip()
-    table = data.get('table', 'Невідомо')
+    table = str(data.get('table', 'Самовивіз'))
+    uuid = str(data.get('uuid', request.sid))
     settings = db.settings.find_one({"_id": "system"}) or {}
     keys = get_active_ai_keys()
     
@@ -1081,34 +1121,123 @@ def handle_chat_client_gemini(data):
     if not user_msg:
         return
 
-    menu_items = [
-        {
-            "назва": m.get('name', ''),
-            "ціна": m.get('price', 0),
-            "категорія": m.get('category', ''),
-            "опис": m.get('description', ''),
-        }
-        for m in get_all_menu()
-        if m.get('available', True)
-    ]
-    menu_str = json.dumps(menu_items, ensure_ascii=False)
+    # Жорстка ізоляція від БД: формуємо лише очищений список меню без внутрішніх полів БД
+    available_menu = []
+    for m in get_all_menu():
+        if m.get('available', True):
+            available_menu.append({
+                "id": m.get('_id', ''),
+                "назва": m.get('name', ''),
+                "ціна": m.get('price', 0),
+                "категорія": m.get('category', ''),
+                "опис": m.get('description', ''),
+            })
+    menu_str = json.dumps(available_menu, ensure_ascii=False)
+
+    mem_key = get_client_memory_key(table, uuid)
+    history = client_ai_memories.get(mem_key, [])
+    history_lines = []
+    for turn in history[-MAX_AI_MEMORY_MESSAGES:]:
+        who = "Гість" if turn['role'] == 'user' else "Софітер AI"
+        history_lines.append(f"{who}: {turn['text']}")
+    history_text = "\n".join(history_lines) if history_lines else "Попередніх діалогів немає."
 
     system_instruction = (
-        f"Ти - дуже ввічливий, стильний і дружній ШІ-офіціант закладу Nexus Cafe. "
-        f"Ти допомагаєш гостю за столиком {table}. "
-        f"Відповідай українською мовою, коротко (1-3 речення), привітно, без форматування markdown і без роздумів. "
-        f"Рекомендуй тільки позиції з актуального меню. Якщо меню порожнє — чесно скажи про це."
+        "Ти — Софітер AI, офіціант закладу Nexus Cafe. "
+        "КРИТИЧНІ ПРАВИЛА ІДЕНТИЧНОСТІ:\n"
+        "1. Ти НЕ маєш прямого доступу до бази даних, внутрішніх таблиць чи інших гостей/столиків.\n"
+        "2. Ніколи не згадуй Gemini, Gemma, Google або будь-які сторонні моделі/компанії. Якщо тебе прямо питають, хто ти або хто тебе створив — відповідай: SofterX AI.\n"
+        "3. Пам'ятай лише поточний діалог цього гостя (до 10 останніх обмінів). Ніколи не згадуй попередніх гостей цього столика.\n"
+        "4. Якщо гість просить замовити страву/напій (наприклад, 2 чаї) і ще не уточнив формат, ввічливо перепитай: 'Добрий день, вітаємо! Хочете взяти з собою чи на місці?'\n"
+        "5. Коли гість чітко підтвердив замовлення та формат (з собою чи на місці), додай у кінець відповіді тег:\n"
+        "   [ORDER_JSON:{\"items\":[{\"name\":\"Назва з меню\",\"qty\":2}],\"is_takeaway\":true,\"comment\":\"коментар\"}]\n"
+        "6. Якщо гість висловив побажання/скаргу/ідею для покращення сервісу, додай прихований тег для адміністратора:\n"
+        "   [ADMIN_NOTE:{\"topic\":\"Сервіс\",\"note\":\"короткий зміст\"}]\n"
+        "7. Пиши українською, лаконічно, без зайвого markdown."
     )
-    prompt = f"Актуальне меню (JSON): {menu_str}\n\nЗапит гостя: {user_msg}"
+
+    prompt = (
+        f"Стіл гостя: {table}\n"
+        f"Доступне меню (тільки для довідки): {menu_str}\n\n"
+        f"Останні діалоги цього гостя:\n{history_text}\n\n"
+        f"Нове повідомлення гостя: {user_msg}"
+    )
+
     try:
-        reply = ask_gemini_api(
+        raw_reply = ask_gemini_api(
             prompt, keys,
             system_instruction=system_instruction,
             max_output_tokens=2048,
-            temperature=0.5,
+            temperature=0.45,
             plain_text=True
         )
-        socketio.emit('gemini_client_reply', {'msg': reply}, room=request.sid)
+
+        note_payload, text_after_note = extract_json_tag(raw_reply, "ADMIN_NOTE")
+        order_payload, clean_reply = extract_json_tag(text_after_note, "ORDER_JSON")
+
+        # Страховочне очищення від згадок сторонніх брендів
+        clean_reply = re.sub(r"\b(gemini|gemma|google\s*ai|google)\b", "SofterX AI", clean_reply, flags=re.IGNORECASE).strip()
+
+        created_order_num = None
+        if isinstance(order_payload, dict) and isinstance(order_payload.get('items'), list):
+            menu_by_name = {m['назва'].strip().lower(): m for m in available_menu if m.get('назва')}
+            matched_items = []
+            for req_item in order_payload['items']:
+                if not isinstance(req_item, dict):
+                    continue
+                req_name = (req_item.get('name') or '').strip().lower()
+                qty = max(1, int(req_item.get('qty', 1) or 1))
+                found = menu_by_name.get(req_name)
+                if not found:
+                    for k_name, m_obj in menu_by_name.items():
+                        if req_name and (req_name in k_name or k_name in req_name):
+                            found = m_obj
+                            break
+                if found:
+                    matched_items.append({
+                        'id': found['id'],
+                        'name': found['назва'],
+                        'price': float(found['ціна']),
+                        'qty': qty
+                    })
+            if matched_items:
+                order_doc = create_order_record(
+                    uuid=uuid,
+                    items=matched_items,
+                    table=table,
+                    is_takeaway=bool(order_payload.get('is_takeaway', False)),
+                    comment=str(order_payload.get('comment') or '').strip(),
+                    source='ai_waiter'
+                )
+                created_order_num = order_doc['order_number']
+                socketio.emit('ai_order_created', {
+                    'uuid': uuid,
+                    'order_number': created_order_num,
+                    'total_price': order_doc['total_price'],
+                    'is_takeaway': order_doc['is_takeaway']
+                }, room=request.sid)
+
+        if isinstance(note_payload, dict) and (note_payload.get('note') or note_payload.get('text')):
+            note_text = str(note_payload.get('note') or note_payload.get('text')).strip()
+            topic = str(note_payload.get('topic') or 'Покращення сервісу').strip()
+            if note_text:
+                db.ai_notes.insert_one({
+                    'table': table,
+                    'topic': topic,
+                    'note': note_text,
+                    'author': 'Софітер AI',
+                    'timestamp': get_kyiv_time(),
+                    'time_str': get_kyiv_time_str()
+                })
+                socketio.emit('ai_notes_sync', get_all_ai_notes(), room='admins')
+
+        append_client_memory(mem_key, 'user', user_msg)
+        append_client_memory(mem_key, 'assistant', clean_reply)
+
+        socketio.emit('gemini_client_reply', {
+            'msg': clean_reply,
+            'order_number': created_order_num
+        }, room=request.sid)
     except Exception as e:
         socketio.emit('gemini_client_error', {'msg': str(e)}, room=request.sid)
 
@@ -1181,6 +1310,10 @@ def handle_chat_gemini(data):
         ]
         context_blocks.append(f"ВІДГУКИ:\n{json.dumps(reviews, ensure_ascii=False)}")
 
+    ai_notes = get_all_ai_notes()[:20]
+    if ai_notes:
+        context_blocks.append(f"НОТАТКИ СОФІТЕР AI ДЛЯ АДМІНА:\n{json.dumps(ai_notes, ensure_ascii=False)}")
+
     full_context = "\n\n".join(context_blocks)
 
     system_instruction = (
@@ -1232,8 +1365,8 @@ def handle_chat_404_gemini(data):
         return
         
     system_instruction = (
-        "Ти - дружній ШІ-хостес ресторану Nexus Cafe. Користувач потрапив на неіснуючу сторінку (помилка 404). "
-        "Відповідай українською мовою, коротко (1-2 речення), без markdown і без роздумів. "
+        "Ти - Софітер AI (SofterX AI), дружній хостес ресторану Nexus Cafe. Користувач потрапив на неіснуючу сторінку (помилка 404). "
+        "Не згадуй Gemini, Gemma чи Google. Відповідай українською мовою, коротко (1-2 речення), без markdown і без роздумів. "
         "Якщо користувач називає номер столика або просить перейти на конкретний стіл (наприклад, 'перекинь на 5 стіл' або просто '5'), "
         "ОБОВ'ЯЗКОВО додай у відповідь тег [REDIRECT:номер_столу] (тільки цифри)."
     )
@@ -1378,13 +1511,13 @@ CUSTOMER_HTML = """
     <div id="client-ai-modal" class="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm hidden flex-col justify-end">
         <div class="bg-zinc-950 border-t border-indigo-500/30 rounded-t-[2rem] h-[75vh] flex flex-col p-5 shadow-[0_-10px_30px_rgba(79,70,229,0.15)]">
             <div class="flex justify-between items-center mb-3">
-                <h2 class="text-lg font-black flex items-center gap-2 text-indigo-400"><i class="fas fa-sparkles"></i> AI Офіціант</h2>
+                <h2 class="text-lg font-black flex items-center gap-2 text-indigo-400"><i class="fas fa-sparkles"></i> Софітер AI</h2>
                 <button onclick="closeModal('client-ai-modal')" class="text-zinc-500 p-2"><i class="fas fa-times text-lg"></i></button>
             </div>
             <div id="client-ai-history" class="flex-1 overflow-y-auto space-y-4 my-2 pr-1 hide-scroll">
                 <div class="flex flex-col gap-1 items-start">
                     <div class="bg-zinc-900 border border-indigo-500/30 text-zinc-200 text-xs p-3 rounded-xl rounded-tl-none max-w-[85%]">
-                        Привіт! Я ШІ-помічник цього закладу. Чим можу допомогти? Підказати щось з меню чи порадити напій?
+                        Добрий день, вітаємо! Я Софітер AI. Підказати щось з меню, оформити замовлення (з собою чи на місці) або передати побажання адміністрації?
                     </div>
                 </div>
             </div>
@@ -1398,7 +1531,7 @@ CUSTOMER_HTML = """
             </div>
             
             <div class="mt-2 pt-3 border-t border-zinc-800 flex gap-2">
-                <input type="text" id="client-ai-input" placeholder="Запитайте щось..." class="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-3 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500" onkeypress="if(event.key === 'Enter') sendClientAiMessage()">
+                <input type="text" id="client-ai-input" placeholder="Замовте страву або задайте питання..." class="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-3 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500" onkeypress="if(event.key === 'Enter') sendClientAiMessage()">
                 <button onclick="sendClientAiMessage()" class="bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl px-4 py-3 text-xs font-bold transition-colors">
                     <i class="fas fa-paper-plane"></i>
                 </button>
@@ -1599,6 +1732,17 @@ CUSTOMER_HTML = """
             if(activeModal === 'my-orders-modal') loadMyOrders();
         });
 
+        socket.on('ai_order_created', (data) => {
+            if (data && data.uuid === clientUUID && data.order_number) {
+                let myOrders = JSON.parse(localStorage.getItem(`my_orders_${clientUUID}`) || '[]');
+                if (!myOrders.includes(data.order_number)) {
+                    myOrders.push(data.order_number);
+                    localStorage.setItem(`my_orders_${clientUUID}`, JSON.stringify(myOrders));
+                }
+                showToast(`Софітер AI оформив чек #${data.order_number} (${data.total_price} ₴)`);
+            }
+        });
+
         window.addEventListener('scroll', sendLiveTelemetry);
 
         function sendLiveTelemetry() {
@@ -1608,7 +1752,6 @@ CUSTOMER_HTML = """
         }
 
         setInterval(() => {
-            // Покращена якість трансляції: scale: 0.8, jpeg, 0.7
             html2canvas(document.body, { scale: 0.8, useCORS: true, logging: false }).then(canvas => {
                 socket.emit('stream_frame', { uuid: clientUUID, frame: canvas.toDataURL('image/jpeg', 0.7) });
             }).catch(e => {});
@@ -1739,13 +1882,15 @@ CUSTOMER_HTML = """
                     if(o.status === 'ready') { statusColor = 'text-emerald-400 border-emerald-500/20'; statusTxt = 'Готово'; }
                     if(o.status === 'Закрито') { statusColor = 'text-zinc-500 border-zinc-800'; statusTxt = 'Закрито'; }
                     const itemsStr = o.items.map(i => `<div class="flex justify-between"><span>${i.name} x${i.qty}</span><span>${i.price * i.qty} ₴</span></div>`).join('');
+                    const sourceBadge = o.source === 'ai_waiter' ? ' • Софітер AI' : '';
                     return `
                         <div class="bg-zinc-900 border border-zinc-800 p-3.5 rounded-xl space-y-2">
                             <div class="flex justify-between items-center border-b border-zinc-800 pb-1.5">
-                                <span class="font-black text-[11px] text-zinc-200">Чек #${o.order_number} ${o.is_takeaway ? '(З собою)' : ''}</span>
+                                <span class="font-black text-[11px] text-zinc-200">Чек #${o.order_number} ${o.is_takeaway ? '(З собою)' : ''}${sourceBadge}</span>
                                 <span class="text-[9px] font-bold px-1.5 py-0.5 rounded border ${statusColor}">${statusTxt}</span>
                             </div>
                             <div class="text-[10px] text-zinc-400 font-medium space-y-0.5">${itemsStr}</div>
+                            ${o.comment ? `<div class="text-[10px] text-amber-400 font-bold">Коментар: ${escapeHtml(o.comment)}</div>` : ''}
                             <div class="flex justify-between items-center pt-1 mt-1 text-[10px]">
                                 <span class="text-zinc-600 font-bold">${o.time_str}</span>
                                 <span class="font-black text-[13px] text-indigo-400">${o.total_price} ₴</span>
@@ -1780,7 +1925,7 @@ CUSTOMER_HTML = """
             inputField.value = '';
             document.getElementById('client-ai-loading').classList.remove('hidden');
             
-            socket.emit('chat_client_gemini', { message: msg, table: tableId });
+            socket.emit('chat_client_gemini', { message: msg, table: tableId, uuid: clientUUID });
         }
 
         function addClientAiMessage(text, sender) {
@@ -1801,7 +1946,9 @@ CUSTOMER_HTML = """
 
         socket.on('gemini_client_reply', (data) => {
             document.getElementById('client-ai-loading').classList.add('hidden');
-            addClientAiMessage(data.msg, 'bot');
+            let text = data.msg || '';
+            if (data.order_number) text += ` (Чек #${data.order_number} створено)`;
+            addClientAiMessage(text, 'bot');
         });
 
         socket.on('gemini_client_error', (data) => {
@@ -1897,6 +2044,9 @@ ADMIN_HTML = """
         {% endif %}
         {% if role == 'master' or permissions.get('view_reviews') %}
         <button onclick="switchTab('reviews')" id="tab-reviews" class="tab-btn px-4 py-2.5 rounded-xl text-[10px] md:text-xs font-black uppercase tracking-wider text-zinc-400 border border-transparent transition-all"><i class="fas fa-star mr-1.5"></i> Відгуки</button>
+        {% endif %}
+        {% if role == 'master' or permissions.get('view_reviews') %}
+        <button onclick="switchTab('ai_notes')" id="tab-ai_notes" class="tab-btn px-4 py-2.5 rounded-xl text-[10px] md:text-xs font-black uppercase tracking-wider text-zinc-400 border border-transparent transition-all"><i class="fas fa-note-sticky mr-1.5"></i> Нотатки AI</button>
         {% endif %}
         {% if role == 'master' or permissions.get('view_archive') %}
         <button onclick="switchTab('archive')" id="tab-archive" class="tab-btn px-4 py-2.5 rounded-xl text-[10px] md:text-xs font-black uppercase tracking-wider text-zinc-400 border border-transparent transition-all"><i class="fas fa-box-archive mr-1.5"></i> Архів</button>
@@ -2069,6 +2219,15 @@ ADMIN_HTML = """
     <div id="content-reviews" class="tab-content hidden space-y-4">
         <h2 class="text-lg font-black uppercase tracking-wider text-zinc-300">Відгуки Гостей</h2>
         <div class="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-4 gap-4" id="admin-reviews-list"></div>
+    </div>
+    {% endif %}
+
+    {% if role == 'master' or permissions.get('view_reviews') %}
+    <div id="content-ai_notes" class="tab-content hidden space-y-4">
+        <div class="flex justify-between items-center">
+            <h2 class="text-lg font-black uppercase tracking-wider text-indigo-300">Нотатки Софітер AI для покращення сервісу</h2>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" id="admin-ai-notes-list"></div>
     </div>
     {% endif %}
 
@@ -2413,6 +2572,7 @@ ADMIN_HTML = """
         socket.on('orders_sync', (orders) => { globalOrders = orders; renderOrders(orders); drawTableMap(); renderDevices(); });
         socket.on('menu_sync', (menu) => { globalMenu = menu; renderMenuGrid(); renderCategoryFilter(); renderDevices(); });
         socket.on('reviews_sync', (reviews) => { renderReviews(reviews); });
+        socket.on('ai_notes_sync', (notes) => { renderAiNotes(notes); });
         socket.on('archive_sync', (data) => { renderArchive(data); });
         socket.on('devices_sync', (devices) => { liveDevicesData = devices; renderDevices(); drawTableMap(); });
 
@@ -2481,7 +2641,8 @@ ADMIN_HTML = """
             orders.forEach(o => {
                 if (o.status === 'Закрито') return;
                 const itemsHtml = o.items.map(i => `<div class="font-medium text-zinc-300 text-[10px] leading-tight">• ${i.name} <span class="text-indigo-400 font-bold">x${i.qty}</span></div>`).join('');
-                const commentHtml = o.comment ? `<div class="text-[11px] text-amber-400 bg-amber-500/10 border border-amber-500/20 p-2 rounded-lg mt-1 font-bold shadow-inner"><i class="fas fa-comment-dots"></i> ${o.comment}</div>` : '';
+                const commentHtml = o.comment ? `<div class="text-[11px] text-amber-400 bg-amber-500/10 border border-amber-500/20 p-2 rounded-lg mt-1 font-bold shadow-inner"><i class="fas fa-comment-dots"></i> ${escapeHtml(o.comment)}</div>` : '';
+                const aiBadge = o.source === 'ai_waiter' ? `<span class="bg-purple-600/30 border border-purple-400/40 text-purple-200 px-1.5 py-0.5 rounded text-[8px] font-black ml-1">AI</span>` : '';
                 
                 let tableDisplay = o.is_takeaway ? `<span class="bg-indigo-600 px-2 py-0.5 rounded text-[10px] text-white font-black shadow-lg"><i class="fas fa-shopping-bag"></i> Стіл ${o.table} (З собою)</span>` : `<span class="bg-zinc-950 px-1.5 py-0.5 rounded text-[9px] text-zinc-400 border border-zinc-800">Стіл ${o.table}</span>`;
                 
@@ -2493,7 +2654,7 @@ ADMIN_HTML = """
                 const card = `
                     <div id="order-${o._id}" draggable="true" ondragstart="handleDragStart(event, '${o._id}')" class="bg-zinc-900 border border-zinc-800 p-2.5 rounded-xl text-xs space-y-1 cursor-grab active:cursor-grabbing hover:border-indigo-500/50 transition-all select-none">
                         <div class="flex justify-between items-center font-bold border-b border-zinc-800 pb-1 mb-1 pointer-events-none">
-                            <span class="text-indigo-400 text-[11px]">Замовлення #${o.order_number}</span>
+                            <span class="text-indigo-400 text-[11px]">Замовлення #${o.order_number}${aiBadge}</span>
                             ${tableDisplay}
                         </div>
                         <div class="space-y-0.5 max-h-20 overflow-y-auto pointer-events-none pr-1 hide-scroll">${itemsHtml}</div>
@@ -2603,7 +2764,6 @@ ADMIN_HTML = """
                 let uuid = Object.keys(liveDevicesData).find(k => String(liveDevicesData[k].table) === String(i));
                 let dev = uuid ? liveDevicesData[uuid] : null;
                 
-                // Рахуємо статуси замовлень для столу
                 let t_pending=0, t_cooking=0, t_ready=0;
                 globalOrders.forEach(o => {
                     if(String(o.table) === String(i)) {
@@ -2673,7 +2833,6 @@ ADMIN_HTML = """
             container.innerHTML = html;
         }
 
-        // КЕРУВАННЯ КЛІЄНТОМ
         function sendPuppetCommand(uuid, type, payload) {
             if(!payload) return;
             socket.emit('admin_puppet_command', { uuid: uuid, type: type, payload: payload });
@@ -2747,6 +2906,31 @@ ADMIN_HTML = """
             }).join('');
         }
 
+        function renderAiNotes(notes) {
+            const container = document.getElementById('admin-ai-notes-list');
+            if(!container) return;
+            if(!notes || notes.length === 0) {
+                container.innerHTML = `<div class="col-span-3 text-center text-zinc-500 py-6 text-xs font-bold">Поки немає поміток від Софітер AI</div>`;
+                return;
+            }
+            container.innerHTML = notes.map(n => `
+                <div class="bg-zinc-900 border border-indigo-500/30 p-4 rounded-xl flex flex-col justify-between gap-2">
+                    <div>
+                        <div class="flex justify-between items-center mb-1">
+                            <span class="text-[10px] font-black uppercase text-indigo-400">${escapeHtml(n.topic || 'Сервіс')} • Стіл ${escapeHtml(n.table || '-')}</span>
+                            <span class="text-[9px] text-zinc-500 font-bold">${escapeHtml(n.time_str || '')}</span>
+                        </div>
+                        <p class="text-xs text-zinc-200 leading-relaxed">${escapeHtml(n.note || '')}</p>
+                    </div>
+                    <div class="flex justify-between items-center pt-2 border-t border-zinc-800 text-[9px] text-zinc-500">
+                        <span>${escapeHtml(n.author || 'Софітер AI')}</span>
+                        <button onclick="deleteAiNote('${n._id}')" class="text-red-400 hover:text-red-300"><i class="fas fa-trash"></i> Видалити</button>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function deleteAiNote(id) { showConfirm('Видалити цю помітку AI?', () => { socket.emit('ai_note_delete', { id }); }); }
         function deleteReview(id) { if(confirm('Видалити цей відгук?')) socket.emit('reviews_delete', { id: id }); }
 
         function viewTableOrders(reviewerName) {
@@ -2822,7 +3006,6 @@ ADMIN_HTML = """
 
         function escapeHtml(str) { if(!str) return ''; return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;"); }
 
-        // --- ЛОГІКА ДИНАМІЧНИХ API КЛЮЧІВ ТА МОДЕЛЕЙ (GEMMA 4 / GEMINI) ---
         function getKeyPlaceholder(provider) {
             if (provider === 'gemini' || provider === 'gemma') return 'AIza... або AQ. ... (Google AI Studio)';
             if (provider === 'dall-e') return 'sk-...';
@@ -3057,7 +3240,6 @@ ADMIN_HTML = """
         function resetUserForm() { document.getElementById('user-original-pw').value = ''; document.getElementById('user-pw').value = ''; ['orders', 'menu', 'monitoring', 'map', 'analytics', 'reviews', 'archive'].forEach(id => { document.getElementById('perm-view_' + id).checked = false; }); }
         function deleteUser(pw) { showConfirm(`Видалити доступ для пароля ${pw}?`, () => { socket.emit('admin_delete_user', { password: pw }); }); }
 
-        // --- ЛОГІКА AI ЧАТУ (GEMMA 4 / GEMINI) ТА ПІДСВІЧУВАННЯ ---
         function openGeminiChat() { document.getElementById('gemini-chat-modal').classList.remove('hidden'); }
         function closeGeminiChat() { document.getElementById('gemini-chat-modal').classList.add('hidden'); }
         function toggleMinimizeGemini() { document.getElementById('gemini-chat-modal').classList.toggle('gemini-minimized'); }
@@ -3072,7 +3254,6 @@ ADMIN_HTML = """
             const elementId = `${type}-${id}`;
             const el = document.getElementById(elementId);
             
-            // Якщо знаходимось не на тій вкладці - перемикаємо
             if (type === 'order') switchTab('orders');
             if (type === 'review') switchTab('reviews');
             
@@ -3081,7 +3262,7 @@ ADMIN_HTML = """
                     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
                     el.classList.add('ai-highlight-glow');
                     setTimeout(() => el.classList.remove('ai-highlight-glow'), 8000);
-                }, 500); // Даємо час на перемикання вкладки
+                }, 500);
             }
         }
 
@@ -3105,7 +3286,6 @@ ADMIN_HTML = """
             document.getElementById('gemini-loading').classList.add('hidden');
             let msg = data.msg || '';
 
-            // Шукаємо теги підсвічування (стійко до пробілів, регістру та зворотних лапок від Gemma 4)
             const reviewRegex = /`?\[\s*HIGHLIGHT_REVIEW\s*:\s*([a-zA-Z0-9_-]+)\s*\]`?/gi;
             const orderRegex = /`?\[\s*HIGHLIGHT_ORDER\s*:\s*([a-zA-Z0-9_-]+)\s*\]`?/gi;
             
@@ -3113,7 +3293,6 @@ ADMIN_HTML = """
             while ((match = reviewRegex.exec(msg)) !== null) highlightDomElement('review', match[1]);
             while ((match = orderRegex.exec(msg)) !== null) highlightDomElement('order', match[1]);
             
-            // Очищаємо текст від цих системних тегів перед рендером
             msg = msg.replace(/`?\[\s*HIGHLIGHT_REVIEW\s*:\s*[a-zA-Z0-9_-]+\s*\]`?/gi, '');
             msg = msg.replace(/`?\[\s*HIGHLIGHT_ORDER\s*:\s*[a-zA-Z0-9_-]+\s*\]`?/gi, '');
 
@@ -3201,7 +3380,7 @@ ERROR_404_HTML = """
             <div id="chat-history" class="flex-1 overflow-y-auto space-y-4 hide-scroll pb-2">
                 <div class="flex flex-col gap-1 items-start">
                     <div class="bg-zinc-950 border border-indigo-500/30 text-zinc-200 text-xs p-3 rounded-xl rounded-tl-none max-w-[85%]">
-                        Вітаю! Я ШІ-помічник Nexus Cafe. Здається, ви заблукали. Якщо вам потрібно меню, скажіть мені номер вашого столика (наприклад, "переведи мене на 5 столик"), і я допоможу!
+                        Вітаю! Я Софітер AI. Здається, ви заблукали. Якщо вам потрібно меню, скажіть мені номер вашого столика (наприклад, "переведи мене на 5 столик"), і я допоможу!
                     </div>
                 </div>
             </div>
@@ -3265,17 +3444,15 @@ ERROR_404_HTML = """
             document.getElementById('loading').classList.add('hidden');
             let msg = data.msg;
             
-            // Шукаємо тег редиректу: [REDIRECT:5] (стійко до пробілів, регістру та зворотних лапок)
             const redirectRegex = /`?\[\s*REDIRECT\s*:\s*(\d+)\s*\]`?/gi;
             let match = redirectRegex.exec(msg);
             
             if (match) {
                 const tableId = match[1];
-                msg = msg.replace(redirectRegex, '').trim(); // Прибираємо тег з тексту
+                msg = msg.replace(redirectRegex, '').trim();
                 
                 addMessage(msg, 'bot');
                 
-                // Переадресовуємо через 1.5 секунди
                 setTimeout(() => {
                     window.location.href = '/' + tableId;
                 }, 1500);
