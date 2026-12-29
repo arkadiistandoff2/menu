@@ -2,15 +2,25 @@ import eventlet
 eventlet.monkey_patch()
 
 import os
+import re
+import ssl
+import time
 import json
 import random
 import urllib.request
 import urllib.error
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from bson.objectid import ObjectId
 from flask import Flask, request, render_template_string, session, redirect, url_for, jsonify
 from flask_socketio import SocketIO, emit, join_room
 from pymongo import MongoClient
+
+try:
+    import certifi
+    SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    SSL_CONTEXT = ssl.create_default_context()
 
 # ==============================================================================
 # 1. ІНІЦІАЛІЗАЦІЯ ТА НАЛАШТУВАННЯ БАЗИ ДАНИХ
@@ -21,6 +31,8 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet', max_ht
 
 MONGO_URI = os.environ.get('MONGO_URI', 'mongodb://localhost:27017/cafe_db')
 
+DEFAULT_AI_MODEL = "gemma-4-26b-a4b-it"
+
 try:
     client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
     db = client.get_default_database(default='cafe_db')
@@ -29,7 +41,9 @@ try:
     if not db.settings.find_one({"_id": "system"}):
         db.settings.insert_one({
             "_id": "system", 
-            "gemini_enabled": False, 
+            "gemini_enabled": False,
+            "gemini_model": DEFAULT_AI_MODEL,
+            "gemini_model_fallback": True,
             "api_keys": [
                 {"id": "init_1", "provider": "gemini", "key": "", "active": True}
             ],
@@ -130,39 +144,398 @@ def handle_admin_init():
     socketio.emit('archive_sync', get_archive_data(), room='admins')
     socketio.emit('analytics_sync', calculate_dashboard_stats(), room='admins')
 
-def ask_gemini_api(prompt, keys_list):
-    # Витягуємо налаштування безпосередньо з бази всередині функції
-    settings = db.settings.find_one({"_id": "system"}) or {}
-    model_name = settings.get("gemini_model", "gemini-1.5-flash")
-    
-    # Використовуємо v1beta та динамічну назву моделі
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-    payload = {"contents": [{"parts": [{"text": prompt}]}]}
-    
+# ==============================================================================
+# 2.1. АДАПТЕР ШІ: GEMMA 4 & GEMINI (GOOGLE AI STUDIO API)
+# ==============================================================================
+AI_MODEL_CATALOG = [
+    {"id": "gemma-4-26b-a4b-it", "label": "Gemma 4 26B A4B (Швидка, рекомендована)", "group": "Gemma 4"},
+    {"id": "gemma-4-31b-it", "label": "Gemma 4 31B (Максимальна якість)", "group": "Gemma 4"},
+    {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite (Найшвидша)", "group": "Gemini 3"},
+    {"id": "gemini-3.6-flash", "label": "Gemini 3.6 Flash (Збалансована)", "group": "Gemini 3"},
+    {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (Потужна Flash)", "group": "Gemini 3"},
+    {"id": "gemini-helium", "label": "Gemini Helium (Швидкий Gemini 4)", "group": "Gemini 4"},
+    {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Топовий швидкий)", "group": "Gemini 4"},
+    {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon (Найпотужніший)", "group": "Gemini 4"},
+    {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite (Legacy)", "group": "Legacy"},
+]
+
+DEPRECATED_MODEL_MAP = {
+    "gemini-1.0-pro": "gemma-4-26b-a4b-it",
+    "gemini-pro": "gemma-4-26b-a4b-it",
+    "gemini-1.5-flash": "gemini-3.5-flash-lite",
+    "gemini-1.5-flash-latest": "gemini-3.5-flash-lite",
+    "gemini-1.5-pro": "gemini-3.8-flash",
+    "gemini-1.5-pro-latest": "gemini-3.8-flash",
+    "gemini-2.0-flash": "gemini-3.5-flash-lite",
+    "gemini-2.0-flash-lite": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-4-argon": "gemini-4-carbon",
+}
+
+FALLBACK_MODELS_ORDER = [
+    "gemma-4-26b-a4b-it",
+    "gemini-3.5-flash-lite",
+    "gemma-4-31b-it",
+    "gemini-3.6-flash",
+]
+
+GOOGLE_AI_PROVIDERS = {"gemini", "gemma", "google"}
+
+def mask_api_key(key):
+    k = (key or "").strip()
+    if len(k) <= 8:
+        return "****"
+    return f"{k[:4]}...{k[-4:]}"
+
+def is_gemma_model(model_name):
+    return (model_name or "").strip().lower().startswith("gemma")
+
+def resolve_model_name(raw_model):
+    model = (raw_model or "").strip()
+    if model.startswith("models/"):
+        model = model[len("models/"):]
+    if not model or model == "custom":
+        return DEFAULT_AI_MODEL, False
+    mapped = DEPRECATED_MODEL_MAP.get(model.lower())
+    if mapped:
+        return mapped, True
+    return model, False
+
+def parse_google_api_error(http_code, raw_body):
+    status = ""
+    message = ""
+    try:
+        err_json = json.loads(raw_body)
+        err_obj = err_json.get("error", {}) if isinstance(err_json, dict) else {}
+        status = err_obj.get("status", "")
+        message = err_obj.get("message", "")
+    except Exception:
+        message = (raw_body or "").strip()[:300]
+
+    details = f"HTTP {http_code}"
+    if status:
+        details += f" ({status})"
+    if message:
+        details += f": {message}"
+
+    if "ACCESS_TOKEN_TYPE_UNSUPPORTED" in details:
+        details += " [Підказка: ключ формату AQ. може активуватись до 1 хвилини або потребує нового ключа в Google AI Studio]"
+    elif "API_KEY_INVALID" in details:
+        details += " [Підказка: перевірте правильність API-ключа та чи увімкнений Generative Language API]"
+    return details, status, message
+
+def extract_model_text(res_data, plain_text=False):
+    if not isinstance(res_data, dict):
+        raise Exception("Некоректна відповідь від API (очікувався JSON-об'єкт).")
+
+    candidates = res_data.get("candidates") or []
+    if not candidates:
+        block_reason = (res_data.get("promptFeedback") or {}).get("blockReason")
+        if block_reason:
+            raise Exception(f"Запит заблоковано фільтром безпеки: {block_reason}")
+        raise Exception("Модель не повернула жодного варіанта відповіді.")
+
+    cand = candidates[0] or {}
+    finish_reason = cand.get("finishReason", "")
+    parts = ((cand.get("content") or {}).get("parts")) or []
+
+    # Відфільтровуємо службові частини з роздумами (Gemma 4 / Gemini 3-4)
+    text_chunks = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            continue
+        t = part.get("text")
+        if t:
+            text_chunks.append(t)
+
+    text = "".join(text_chunks).strip()
+
+    # Страховочне очищення тегів роздумів, якщо модель повернула їх у тексті
+    text = re.sub(r"<\|channel>thought.*?<channel\|>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<(?:thought|thinking)>.*?</(?:thought|thinking)>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    text = text.strip()
+
+    if not text:
+        if finish_reason == "MAX_TOKENS":
+            raise Exception("Модель вичерпала ліміт токенів на роздуми (MAX_TOKENS).")
+        if finish_reason in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT"):
+            raise Exception(f"Відповідь заблоковано ({finish_reason}).")
+        raise Exception(f"Порожня відповідь від моделі (finishReason={finish_reason or 'unknown'}).")
+
+    if plain_text:
+        text = clean_plain_text(text)
+
+    return text
+
+def clean_plain_text(text):
+    # Прибираємо зайвий markdown для коротких відповідей (відгуки, промо, чат гостя, 404)
+    t = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    t = re.sub(r"\*\*(.*?)\*\*", r"\1", t)
+    t = re.sub(r"__(.*?)__", r"\1", t)
+    t = re.sub(r"(?<!\w)\*(?!\s)(.*?)(?<!\s)\*(?!\w)", r"\1", t)
+    t = re.sub(r"^#{1,6}\s+", "", t, flags=re.MULTILINE)
+    t = t.replace("`", "").strip()
+    if len(t) >= 2 and ((t[0] == '"' and t[-1] == '"') or (t[0] == '«' and t[-1] == '»')):
+        t = t[1:-1].strip()
+    return t
+
+def _build_generate_payload(model_name, prompt, system_instruction=None, max_output_tokens=2048, temperature=None, merge_system=False):
+    user_text = prompt
+    if system_instruction and merge_system:
+        user_text = f"{system_instruction.strip()}\n\n{prompt}"
+
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+        "generationConfig": {
+            "maxOutputTokens": max_output_tokens,
+        }
+    }
+
+    if system_instruction and not merge_system:
+        payload["systemInstruction"] = {"parts": [{"text": system_instruction.strip()}]}
+
+    # Gemma 4 підтримує temperature та НЕ потребує thinkingBudget/thinkingLevel
+    # (REST API для Gemma 4 може відхиляти thinkingBudget/thinkingLevel помилкою 400).
+    # Нові Gemini 3/4 ігнорують temperature, тому не засмічуємо їм payload.
+    if is_gemma_model(model_name):
+        payload["generationConfig"]["temperature"] = 0.5 if temperature is None else temperature
+    elif temperature is not None and model_name.startswith("gemini-2"):
+        payload["generationConfig"]["temperature"] = temperature
+
+    return payload
+
+def _send_google_request(url, api_key, payload=None, method="POST", timeout=35, use_query_key=False):
+    clean_key = api_key.strip()
+    final_url = url
+    headers = {"Content-Type": "application/json"}
+
+    if use_query_key:
+        sep = "&" if "?" in final_url else "?"
+        final_url = f"{final_url}{sep}key={urllib.parse.quote(clean_key, safe='')}"
+    else:
+        headers["x-goog-api-key"] = clean_key
+
+    data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(final_url, data=data_bytes, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+def get_active_ai_keys(api_keys_override=None):
+    if api_keys_override is not None:
+        api_keys = api_keys_override
+    else:
+        settings = db.settings.find_one({"_id": "system"}) or {}
+        api_keys = settings.get("api_keys", [])
+
+    cleaned = []
+    for item in api_keys:
+        if not isinstance(item, dict):
+            continue
+        provider = (item.get("provider") or "").strip().lower()
+        key = (item.get("key") or "").strip()
+        if provider in GOOGLE_AI_PROVIDERS and item.get("active", False) and key:
+            cleaned.append(key)
+    return cleaned
+
+get_active_gemini_keys = get_active_ai_keys
+
+def _call_single_model(model_name, keys_list, prompt, system_instruction=None, max_output_tokens=2048, temperature=None, plain_text=False, timeout=35):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model_name, safe='.-_')}:generateContent"
     last_error = None
-    for k in keys_list:
-        if not k: continue
-        try:
-            headers = {'Content-Type': 'application/json', 'x-goog-api-key': k.strip()}
-            req = urllib.request.Request(url, data=json.dumps(payload).encode('utf-8'), headers=headers, method='POST')
-            with urllib.request.urlopen(req) as response:
-                res_data = json.loads(response.read().decode())
-                return res_data['candidates'][0]['content']['parts'][0]['text']
-        except urllib.error.HTTPError as e:
-            error_msg = e.read().decode('utf-8')
-            print(f"Gemini token {k[:5]}... failed: HTTP {e.code} - {error_msg}")
-            last_error = f"HTTP {e.code}"
+    last_code = None
+
+    for raw_key in keys_list:
+        k = (raw_key or "").strip()
+        if not k:
             continue
-        except Exception as e:
-            print(f"Gemini token {k[:5]}... failed: {e}")
-            last_error = e
-            continue
-            
-    raise Exception(f"Усі доступні токени не спрацювали. Помилка: {last_error}")
-def get_active_gemini_keys():
+
+        # Спочатку пробуємо стандартний заголовок x-goog-api-key,
+        # для нових ключів AQ. за потреби автоматично повторюємо через ?key=
+        auth_modes = [False, True] if k.startswith("AQ.") else [False]
+        merge_system = False
+
+        for use_query_key in auth_modes:
+            try:
+                payload = _build_generate_payload(
+                    model_name=model_name,
+                    prompt=prompt,
+                    system_instruction=system_instruction,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    merge_system=merge_system,
+                )
+                res_data = _send_google_request(
+                    url, k, payload=payload, method="POST",
+                    timeout=timeout, use_query_key=use_query_key
+                )
+                text = extract_model_text(res_data, plain_text=plain_text)
+                return text, None, None
+            except urllib.error.HTTPError as e:
+                raw_body = e.read().decode("utf-8", errors="replace")
+                err_detail, err_status, err_msg = parse_google_api_error(e.code, raw_body)
+                print(f"AI [{model_name}] key {mask_api_key(k)} failed (query={use_query_key}): {err_detail}")
+                last_error = err_detail
+                last_code = e.code
+
+                # Якщо модель не підтримує systemInstruction — пробуємо злити інструкцію в prompt
+                if e.code == 400 and system_instruction and not merge_system and (
+                    "system" in err_msg.lower() or "developer instruction" in err_msg.lower()
+                ):
+                    try:
+                        retry_payload = _build_generate_payload(
+                            model_name=model_name,
+                            prompt=prompt,
+                            system_instruction=system_instruction,
+                            max_output_tokens=max_output_tokens,
+                            temperature=temperature,
+                            merge_system=True,
+                        )
+                        res_data = _send_google_request(
+                            url, k, payload=retry_payload, method="POST",
+                            timeout=timeout, use_query_key=use_query_key
+                        )
+                        text = extract_model_text(res_data, plain_text=plain_text)
+                        return text, None, None
+                    except urllib.error.HTTPError as retry_e:
+                        retry_body = retry_e.read().decode("utf-8", errors="replace")
+                        retry_detail, _, _ = parse_google_api_error(retry_e.code, retry_body)
+                        last_error = retry_detail
+                        last_code = retry_e.code
+                    except Exception as retry_ex:
+                        last_error = str(retry_ex)
+
+                # Якщо ключ AQ. повернув 401/400 у заголовку — спробуємо ?key=
+                if use_query_key is False and len(auth_modes) > 1 and e.code in (400, 401):
+                    continue
+                # Якщо модель не знайдена (404), інший ключ на тій самій моделі не допоможе
+                if e.code == 404:
+                    return None, last_error, last_code
+                break
+            except Exception as e:
+                print(f"AI [{model_name}] key {mask_api_key(k)} failed: {e}")
+                last_error = str(e)
+                last_code = None
+                break
+
+    return None, last_error, last_code
+
+def ask_gemini_api(
+    prompt,
+    keys_list,
+    system_instruction=None,
+    max_output_tokens=2048,
+    temperature=None,
+    model_override=None,
+    fallback_override=None,
+    return_meta=False,
+    plain_text=False,
+    timeout=35,
+):
     settings = db.settings.find_one({"_id": "system"}) or {}
-    api_keys = settings.get('api_keys', [])
-    return [k['key'] for k in api_keys if k['provider'] == 'gemini' and k['active']]
+    raw_model = model_override if model_override is not None else settings.get("gemini_model", DEFAULT_AI_MODEL)
+    primary_model, was_migrated = resolve_model_name(raw_model)
+    fallback_enabled = settings.get("gemini_model_fallback", True) if fallback_override is None else fallback_override
+
+    clean_keys = [k.strip() for k in (keys_list or []) if isinstance(k, str) and k.strip()]
+    if not clean_keys:
+        raise Exception("Відсутні активні API-ключі Google AI Studio (Gemini / Gemma) у налаштуваннях.")
+
+    models_to_try = [primary_model]
+    if fallback_enabled:
+        for fm in FALLBACK_MODELS_ORDER:
+            if fm not in models_to_try:
+                models_to_try.append(fm)
+
+    errors = []
+    for idx, model_name in enumerate(models_to_try):
+        text, err, code = _call_single_model(
+            model_name=model_name,
+            keys_list=clean_keys,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+            plain_text=plain_text,
+            timeout=timeout,
+        )
+        if text is not None:
+            if return_meta:
+                return text, {
+                    "model_used": model_name,
+                    "primary_model": primary_model,
+                    "used_fallback": idx > 0,
+                    "migrated_from": raw_model if was_migrated else None,
+                }
+            return text
+
+        errors.append(f"{model_name}: {err}")
+        # Немає сенсу перебирати інші моделі при невірному ключі (401)
+        if code == 401:
+            break
+
+    raise Exception("Не вдалося отримати відповідь від ШІ. " + " | ".join(errors[:2]))
+
+def list_available_google_models(keys_list, timeout=15):
+    url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+    clean_keys = [k.strip() for k in (keys_list or []) if isinstance(k, str) and k.strip()]
+    if not clean_keys:
+        raise Exception("Додайте та активуйте хоча б один ключ Gemini / Gemma.")
+
+    last_error = None
+    skip_tokens = ("tts", "embedding", "imagen", "image", "audio", "live", "transcribe", "robotics", "lyria", "genie", "omni", "decision", "antigravity")
+
+    for k in clean_keys:
+        auth_modes = [False, True] if k.startswith("AQ.") else [False]
+        for use_query_key in auth_modes:
+            try:
+                data = _send_google_request(url, k, payload=None, method="GET", timeout=timeout, use_query_key=use_query_key)
+                models = []
+                for m in data.get("models", []):
+                    methods = m.get("supportedGenerationMethods") or []
+                    if "generateContent" not in methods:
+                        continue
+                    name = m.get("name", "")
+                    model_id = name.split("/")[-1] if name else ""
+                    low = model_id.lower()
+                    if not (low.startswith("gemma") or low.startswith("gemini")):
+                        continue
+                    if any(tok in low for tok in skip_tokens):
+                        continue
+                    models.append({
+                        "id": model_id,
+                        "label": m.get("displayName") or model_id,
+                        "group": "Gemma" if low.startswith("gemma") else "Gemini",
+                    })
+
+                def sort_key(item):
+                    mid = item["id"].lower()
+                    if mid.startswith("gemma-4"):
+                        return (0, mid)
+                    if mid.startswith("gemma-"):
+                        return (1, mid)
+                    if mid.startswith("gemini-4") or mid == "gemini-helium":
+                        return (2, mid)
+                    if mid.startswith("gemini-3"):
+                        return (3, mid)
+                    return (4, mid)
+
+                models.sort(key=sort_key)
+                return models
+            except urllib.error.HTTPError as e:
+                raw_body = e.read().decode("utf-8", errors="replace")
+                err_detail, _, _ = parse_google_api_error(e.code, raw_body)
+                last_error = err_detail
+                if use_query_key is False and len(auth_modes) > 1 and e.code in (400, 401):
+                    continue
+                break
+            except Exception as e:
+                last_error = str(e)
+                break
+
+    raise Exception(f"Не вдалося завантажити список моделей: {last_error}")
 
 # ==============================================================================
 # 3. МАРШРУТИ FLASK (HTTP ROUTES)
@@ -182,15 +555,25 @@ def admin():
         return redirect(url_for('login'))
         
     settings = db.settings.find_one({"_id": "system"}) or {}
+    effective_model, was_migrated = resolve_model_name(settings.get("gemini_model", DEFAULT_AI_MODEL))
+    settings_view = dict(settings)
+    settings_view["gemini_model"] = effective_model
+    if "gemini_model_fallback" not in settings_view:
+        settings_view["gemini_model_fallback"] = True
+    if was_migrated:
+        settings_view["migrated_from_model"] = settings.get("gemini_model")
+
     users = list(db.users.find({}, {'_id': 0}))
     
     return render_template_string(
         ADMIN_HTML, 
         role=session.get('role'), 
         permissions=session.get('permissions', {}),
-        settings=settings,
-        settings_json=json.dumps(settings),
-        users_json=json.dumps(users)
+        settings=settings_view,
+        settings_json=json.dumps(settings_view),
+        users_json=json.dumps(users),
+        ai_models_catalog=AI_MODEL_CATALOG,
+        ai_models_catalog_json=json.dumps(AI_MODEL_CATALOG, ensure_ascii=False)
     )
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -444,13 +827,24 @@ def handle_review_add(data):
             eventlet.spawn(auto_reply_to_review, str(res.inserted_id), review_data, keys)
 
 def auto_reply_to_review(review_id, review_data, keys):
-    prompt = f"Користувач {review_data['name']} залишив відгук про наш заклад: '{review_data['text']}' з оцінкою {review_data['rating']} зірок. Напиши коротку, стильну та ввічливу відповідь від імені адміністрації кафе (1-2 речення). Без маркдауну."
+    system_instruction = (
+        "Ти - ввічливий адміністратор кафе Nexus Cafe. "
+        "Відповідай українською мовою, коротко (1-2 речення), тепло і стильно, без markdown, лапок і без зайвих роздумів."
+    )
+    prompt = f"Користувач {review_data.get('name', 'Гість')} залишив відгук: '{review_data.get('text', '')}' з оцінкою {review_data.get('rating', 5)} з 5 зірок. Напиши відповідь від імені закладу."
     try:
-        reply = ask_gemini_api(prompt, keys).strip()
-        db.reviews.update_one({"_id": ObjectId(review_id)}, {"$set": {"admin_reply": reply}})
-        socketio.emit('reviews_sync', get_all_reviews())
+        reply = ask_gemini_api(
+            prompt, keys,
+            system_instruction=system_instruction,
+            max_output_tokens=2048,
+            temperature=0.6,
+            plain_text=True
+        ).strip()
+        if reply:
+            db.reviews.update_one({"_id": ObjectId(review_id)}, {"$set": {"admin_reply": reply}})
+            socketio.emit('reviews_sync', get_all_reviews())
     except Exception as e:
-        print("Gemini Auto-Reply Error:", e)
+        print("AI Auto-Reply Error:", e)
 
 @socketio.on('reviews_delete')
 def handle_reviews_delete(data):
@@ -491,16 +885,120 @@ def handle_admin_import_db(data):
 @socketio.on('admin_save_settings')
 def handle_admin_save_settings(data):
     if session.get('role') == 'master':
-        db.settings.update_one({"_id": "system"}, {"$set": {
-            "gemini_enabled": data.get("gemini_enabled", False),
-            "gemini_model": data.get("gemini_model", "gemini-1.5-flash"), # <-- Додали цей рядок
-            "api_keys": data.get("api_keys", []),
-            "gemini_autoreply": data.get("gemini_autoreply", False),
-            "gemini_access_menu": data.get("gemini_access_menu", True),
-            "gemini_access_orders": data.get("gemini_access_orders", True),
-            "gemini_access_reviews": data.get("gemini_access_reviews", True),
-            "gemini_access_archive": data.get("gemini_access_archive", False)
-        }}, upsert=True)
+        raw_model = (data.get("gemini_model") or DEFAULT_AI_MODEL).strip()
+        model_name, _ = resolve_model_name(raw_model)
+        fallback_enabled = bool(data.get("gemini_model_fallback", True))
+
+        cleaned_keys = []
+        for item in (data.get("api_keys") or []):
+            if not isinstance(item, dict):
+                continue
+            cleaned_keys.append({
+                "id": item.get("id") or f"k_{random.randint(10000, 99999)}",
+                "provider": (item.get("provider") or "gemini").strip().lower(),
+                "key": (item.get("key") or "").strip(),
+                "active": bool(item.get("active", True)),
+            })
+
+        new_settings = {
+            "gemini_enabled": bool(data.get("gemini_enabled", False)),
+            "gemini_model": model_name,
+            "gemini_model_fallback": fallback_enabled,
+            "api_keys": cleaned_keys,
+            "gemini_autoreply": bool(data.get("gemini_autoreply", False)),
+            "gemini_access_menu": bool(data.get("gemini_access_menu", True)),
+            "gemini_access_orders": bool(data.get("gemini_access_orders", True)),
+            "gemini_access_reviews": bool(data.get("gemini_access_reviews", True)),
+            "gemini_access_archive": bool(data.get("gemini_access_archive", False)),
+        }
+        db.settings.update_one({"_id": "system"}, {"$set": new_settings}, upsert=True)
+        socketio.emit('settings_updated', {
+            "gemini_enabled": new_settings["gemini_enabled"],
+            "gemini_model": new_settings["gemini_model"],
+            "gemini_model_fallback": new_settings["gemini_model_fallback"],
+        }, room='admins')
+
+@socketio.on('admin_test_ai')
+def handle_admin_test_ai(data):
+    if session.get('role') != 'master':
+        return
+    data = data or {}
+    keys_override = data.get("api_keys")
+    keys = get_active_ai_keys(keys_override) if keys_override is not None else get_active_ai_keys()
+    raw_model = data.get("gemini_model")
+    fallback_override = data.get("gemini_model_fallback")
+
+    if not keys:
+        socketio.emit('admin_ai_test_result', {
+            'ok': False,
+            'msg': 'Немає жодного активного API-ключа Gemini / Gemma (перевірте галочку та сам ключ).'
+        }, room=request.sid)
+        return
+
+    sid = request.sid
+    def _run_test():
+        t0 = time.time()
+        try:
+            reply, meta = ask_gemini_api(
+                prompt="Відповідай одним словом українською: Працюю",
+                keys_list=keys,
+                system_instruction="Ти тестовий ШІ-асистент Nexus Cafe. Відповідай максимально коротко, без роздумів.",
+                max_output_tokens=1024,
+                temperature=0.2,
+                model_override=raw_model,
+                fallback_override=bool(fallback_override) if fallback_override is not None else None,
+                return_meta=True,
+                plain_text=True,
+                timeout=25,
+            )
+            ms = int((time.time() - t0) * 1000)
+            socketio.emit('admin_ai_test_result', {
+                'ok': True,
+                'model_used': meta['model_used'],
+                'primary_model': meta['primary_model'],
+                'used_fallback': meta['used_fallback'],
+                'latency_ms': ms,
+                'reply': reply[:120],
+            }, room=sid)
+        except Exception as e:
+            ms = int((time.time() - t0) * 1000)
+            socketio.emit('admin_ai_test_result', {
+                'ok': False,
+                'latency_ms': ms,
+                'msg': str(e),
+            }, room=sid)
+
+    eventlet.spawn(_run_test)
+
+@socketio.on('admin_list_ai_models')
+def handle_admin_list_ai_models(data):
+    if session.get('role') != 'master':
+        return
+    data = data or {}
+    keys_override = data.get("api_keys")
+    keys = get_active_ai_keys(keys_override) if keys_override is not None else get_active_ai_keys()
+    if not keys:
+        socketio.emit('admin_ai_models_result', {
+            'ok': False,
+            'msg': 'Спочатку додайте та активуйте API-ключ Google AI Studio (Gemini / Gemma).'
+        }, room=request.sid)
+        return
+
+    sid = request.sid
+    def _run_list():
+        try:
+            models = list_available_google_models(keys, timeout=15)
+            socketio.emit('admin_ai_models_result', {
+                'ok': True,
+                'models': models,
+            }, room=sid)
+        except Exception as e:
+            socketio.emit('admin_ai_models_result', {
+                'ok': False,
+                'msg': str(e),
+            }, room=sid)
+
+    eventlet.spawn(_run_list)
 
 @socketio.on('admin_save_user')
 def handle_admin_save_user(data):
@@ -538,7 +1036,7 @@ def handle_admin_puppet_promo(data):
 
 def generate_and_send_promo(uuid, item_name):
     settings = db.settings.find_one({"_id": "system"}) or {}
-    keys = get_active_gemini_keys()
+    keys = get_active_ai_keys()
     
     fallbacks = [
         f"Пропонуємо скуштувати наш хіт: {item_name}!",
@@ -548,9 +1046,22 @@ def generate_and_send_promo(uuid, item_name):
     promo_text = random.choice(fallbacks)
     
     if settings.get('gemini_enabled') and keys:
-        prompt = f"Згенеруй одне коротке, дуже апетитне речення (максимум 12 слів), щоб запропонувати гостю в кафе замовити страву '{item_name}'. Текст має бути привітним. Пиши без лапок, зірочок і форматування."
+        system_instruction = (
+            "Ти - копірайтер кафе Nexus Cafe. "
+            "Відповідай українською мовою одним коротким, апетитним реченням (максимум 12 слів). "
+            "Без лапок, зірочок, markdown і без зайвих роздумів."
+        )
+        prompt = f"Запропонуй гостю замовити страву '{item_name}'."
         try:
-            promo_text = ask_gemini_api(prompt, keys).strip()
+            generated = ask_gemini_api(
+                prompt, keys,
+                system_instruction=system_instruction,
+                max_output_tokens=2048,
+                temperature=0.7,
+                plain_text=True
+            ).strip()
+            if generated:
+                promo_text = generated
         except Exception as e:
             print(f"Помилка генерації промо для {item_name}: {e}")
             
@@ -559,115 +1070,182 @@ def generate_and_send_promo(uuid, item_name):
 # -- ШІ ДЛЯ КЛІЄНТА (Стильний FAB) --
 @socketio.on('chat_client_gemini')
 def handle_chat_client_gemini(data):
-    user_msg = data.get('message', '')
+    user_msg = (data.get('message') or '').strip()
     table = data.get('table', 'Невідомо')
     settings = db.settings.find_one({"_id": "system"}) or {}
-    keys = get_active_gemini_keys()
+    keys = get_active_ai_keys()
     
     if not settings.get('gemini_enabled') or not keys:
         socketio.emit('gemini_client_error', {'msg': 'ШІ-помічник зараз недоступний.'}, room=request.sid)
         return
-        
-    menu_str = json.dumps([{"назва": m['name'], "ціна": m['price']} for m in get_all_menu()], ensure_ascii=False)
-    
-    prompt = f"""
-    Ти - дуже ввічливий, стильний і дружній ШІ-офіціант закладу Nexus Cafe. 
-    Ти допомагаєш гостю за столиком {table}.
-    Ось наше меню: {menu_str}
-    
-    Запит гостя: "{user_msg}"
-    
-    Відповідай коротко (1-3 речення), привітно, без форматування markdown. Допоможи обрати страву або дай пораду.
-    """
+    if not user_msg:
+        return
+
+    menu_items = [
+        {
+            "назва": m.get('name', ''),
+            "ціна": m.get('price', 0),
+            "категорія": m.get('category', ''),
+            "опис": m.get('description', ''),
+        }
+        for m in get_all_menu()
+        if m.get('available', True)
+    ]
+    menu_str = json.dumps(menu_items, ensure_ascii=False)
+
+    system_instruction = (
+        f"Ти - дуже ввічливий, стильний і дружній ШІ-офіціант закладу Nexus Cafe. "
+        f"Ти допомагаєш гостю за столиком {table}. "
+        f"Відповідай українською мовою, коротко (1-3 речення), привітно, без форматування markdown і без роздумів. "
+        f"Рекомендуй тільки позиції з актуального меню. Якщо меню порожнє — чесно скажи про це."
+    )
+    prompt = f"Актуальне меню (JSON): {menu_str}\n\nЗапит гостя: {user_msg}"
     try:
-        reply = ask_gemini_api(prompt, keys)
+        reply = ask_gemini_api(
+            prompt, keys,
+            system_instruction=system_instruction,
+            max_output_tokens=2048,
+            temperature=0.5,
+            plain_text=True
+        )
         socketio.emit('gemini_client_reply', {'msg': reply}, room=request.sid)
     except Exception as e:
         socketio.emit('gemini_client_error', {'msg': str(e)}, room=request.sid)
 
-# -- GEMINI CHAT INTEGRATION (DYNAMIC CONTEXT & HIGHLIGHTS) --
+# -- GEMINI / GEMMA 4 CHAT INTEGRATION (DYNAMIC CONTEXT & HIGHLIGHTS) --
 @socketio.on('chat_gemini')
 def handle_chat_gemini(data):
     if not session.get('admin_logged'): return
     
     settings = db.settings.find_one({"_id": "system"}) or {}
-    keys = get_active_gemini_keys()
+    keys = get_active_ai_keys()
     
     if not settings.get('gemini_enabled') or not keys:
-        socketio.emit('gemini_chat_error', {'msg': 'Gemini не увімкнено або відсутні активні токени у налаштуваннях.'}, room=request.sid)
+        socketio.emit('gemini_chat_error', {'msg': 'ШІ не увімкнено або відсутні активні API-ключі у налаштуваннях.'}, room=request.sid)
         return
         
-    user_msg = data.get('message', '')
+    user_msg = (data.get('message') or '').strip()
+    if not user_msg:
+        return
     stats = calculate_dashboard_stats()
     
     context_blocks = []
     
     if settings.get('gemini_access_menu'):
         menu = get_all_menu()
-        menu_data = []
-        for item in menu:
-            menu_data.append({"id": item['_id'], "назва": item['name'], "ціна": item['price'], "категорія": item['category'], "продано_раз": item.get('sales_count', 0)})
+        menu_data = [
+            {
+                "id": item.get('_id', ''),
+                "назва": item.get('name', ''),
+                "ціна": item.get('price', 0),
+                "категорія": item.get('category', ''),
+                "продано_раз": item.get('sales_count', 0)
+            }
+            for item in menu
+        ]
         context_blocks.append(f"ДАНІ ПРО ТОВАРИ:\n{json.dumps(menu_data, ensure_ascii=False)}")
 
     if settings.get('gemini_access_orders'):
-        active_orders = [{"id": str(o['_id']), "номер": o['order_number'], "стіл": o['table'], "статус": o['status'], "сума": o['total_price']} for o in db.orders.find({"status": {"$ne": "Закрито"}})]
+        active_orders = [
+            {
+                "id": str(o['_id']),
+                "номер": o.get('order_number', ''),
+                "стіл": o.get('table', ''),
+                "статус": o.get('status', ''),
+                "сума": o.get('total_price', 0)
+            }
+            for o in db.orders.find({"status": {"$ne": "Закрито"}})
+        ]
         context_blocks.append(f"АКТИВНІ ЗАМОВЛЕННЯ:\n{json.dumps(active_orders, ensure_ascii=False)}")
 
     if settings.get('gemini_access_archive'):
-        archive_orders = [{"id": str(o['_id']), "номер": o['order_number'], "сума": o['total_price']} for o in db.orders.find({"status": "Закрито"}).limit(50)]
+        archive_orders = [
+            {
+                "id": str(o['_id']),
+                "номер": o.get('order_number', ''),
+                "сума": o.get('total_price', 0)
+            }
+            for o in db.orders.find({"status": "Закрито"}).sort("timestamp", -1).limit(50)
+        ]
         context_blocks.append(f"АРХІВ ЗАМОВЛЕНЬ (останні 50):\n{json.dumps(archive_orders, ensure_ascii=False)}")
 
     if settings.get('gemini_access_reviews'):
-        reviews = [{"id": str(r['_id']), "ім'я": r['name'], "відгук": r['text'], "оцінка": r['rating']} for r in db.reviews.find().sort("timestamp", -1).limit(30)]
+        reviews = [
+            {
+                "id": str(r['_id']),
+                "ім'я": r.get('name', 'Анонім'),
+                "відгук": r.get('text', ''),
+                "оцінка": r.get('rating', 5)
+            }
+            for r in db.reviews.find().sort("timestamp", -1).limit(30)
+        ]
         context_blocks.append(f"ВІДГУКИ:\n{json.dumps(reviews, ensure_ascii=False)}")
 
     full_context = "\n\n".join(context_blocks)
 
-    prompt = f"""
-    Ти - елітний аналітичний ШІ-асистент Nexus Cafe.
-    
-    ЗАГАЛЬНА СТАТИСТИКА:
-    {json.dumps(stats, ensure_ascii=False)}
-    
-    {full_context}
-    
-    ЗАПИТ КОРИСТУВАЧА: {user_msg}
-    
-    ТВОЄ ЗАВДАННЯ ТА ПРАВИЛА:
-    1. Надай детальну аналітику.
-    2. Використовуй Markdown. Виділяй жирним шрифтом (**текст**) ключові слова.
-    3. ІНТЕРАКТИВНІСТЬ: Якщо ти згадуєш конкретне замовлення або відгук, ТИ ЗОБОВ'ЯЗАНИЙ підсвітити його в інтерфейсі адміна!
-       Для цього додай у свій текст прихований тег:
-       - Для замовлення: [HIGHLIGHT_ORDER:тут_id_замовлення]
-       - Для відгуку: [HIGHLIGHT_REVIEW:тут_id_відгуку]
-    """
+    system_instruction = (
+        "Ти - елітний аналітичний ШІ-асистент Nexus Cafe. Відповідай українською мовою чітко, по суті та без зайвих роздумів.\n"
+        "Правила:\n"
+        "1. Надай детальну та корисну аналітику, спираючись лише на надані дані.\n"
+        "2. Використовуй Markdown (списки, заголовки, виділяй жирним **ключові слова та цифри**).\n"
+        "3. ІНТЕРАКТИВНІСТЬ: якщо ти згадуєш конкретне активне замовлення або відгук із даних, "
+        "ОБОВ'ЯЗКОВО додай у текст прихований тег без зворотних лапок:\n"
+        "   - Для замовлення: [HIGHLIGHT_ORDER:точний_id_замовлення]\n"
+        "   - Для відгуку: [HIGHLIGHT_REVIEW:точний_id_відгуку]\n"
+        "4. Ніколи не вигадуй неіснуючі ID."
+    )
+
+    prompt = (
+        f"ЗАГАЛЬНА СТАТИСТИКА:\n{json.dumps(stats, ensure_ascii=False)}\n\n"
+        f"{full_context}\n\n"
+        f"ЗАПИТ КОРИСТУВАЧА: {user_msg}"
+    )
     
     try:
-        reply = ask_gemini_api(prompt, keys)
-        socketio.emit('gemini_chat_reply', {'msg': reply}, room=request.sid)
+        reply, meta = ask_gemini_api(
+            prompt, keys,
+            system_instruction=system_instruction,
+            max_output_tokens=4096,
+            temperature=0.4,
+            return_meta=True,
+            plain_text=False
+        )
+        socketio.emit('gemini_chat_reply', {
+            'msg': reply,
+            'model': meta['model_used'],
+            'used_fallback': meta['used_fallback'],
+        }, room=request.sid)
     except Exception as e:
         socketio.emit('gemini_chat_error', {'msg': str(e)}, room=request.sid)
 
 # -- 404 CHAT INTEGRATION --
 @socketio.on('chat_404_gemini')
 def handle_chat_404_gemini(data):
-    user_msg = data.get('message', '')
+    user_msg = (data.get('message') or '').strip()
     settings = db.settings.find_one({"_id": "system"}) or {}
-    keys = get_active_gemini_keys()
+    keys = get_active_ai_keys()
     
     if not settings.get('gemini_enabled') or not keys:
         socketio.emit('gemini_404_error', {'msg': 'Вибачте, ШІ-помічник зараз недоступний.'}, room=request.sid)
         return
+    if not user_msg:
+        return
         
-    prompt = f"""
-    Ти - дружній ШІ-помічник ресторану Nexus Cafe. Користувач потрапив на неіснуючу сторінку (помилка 404).
-    Запит користувача: "{user_msg}"
-    
-    ТВОЄ ЗАВДАННЯ:
-    Допоможи користувачу. Якщо він просить перенаправити його на конкретний столик (наприклад, "перекинь на 5 стіл"), додай тег: [REDIRECT:номер_столу]. 
-    """
+    system_instruction = (
+        "Ти - дружній ШІ-хостес ресторану Nexus Cafe. Користувач потрапив на неіснуючу сторінку (помилка 404). "
+        "Відповідай українською мовою, коротко (1-2 речення), без markdown і без роздумів. "
+        "Якщо користувач називає номер столика або просить перейти на конкретний стіл (наприклад, 'перекинь на 5 стіл' або просто '5'), "
+        "ОБОВ'ЯЗКОВО додай у відповідь тег [REDIRECT:номер_столу] (тільки цифри)."
+    )
+    prompt = f"Запит користувача: {user_msg}"
     try:
-        reply = ask_gemini_api(prompt, keys)
+        reply = ask_gemini_api(
+            prompt, keys,
+            system_instruction=system_instruction,
+            max_output_tokens=2048,
+            temperature=0.3,
+            plain_text=True
+        )
         socketio.emit('gemini_404_reply', {'msg': reply}, room=request.sid)
     except Exception as e:
         socketio.emit('gemini_404_error', {'msg': str(e)}, room=request.sid)
@@ -1450,11 +2028,9 @@ ADMIN_HTML = """
                 <h2 class="text-lg font-black text-white">Аналітика закладу</h2>
                 <p class="text-[10px] text-zinc-400 mt-0.5">Ключові показники та графіки</p>
             </div>
-            {% if settings.gemini_enabled %}
-            <button onclick="openGeminiChat()" id="btn-open-gemini" class="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-4 py-2 rounded-xl flex items-center gap-2 shadow-lg transition-all">
-                <i class="fas fa-robot"></i> Чат з Gemini
+            <button onclick="openGeminiChat()" id="btn-open-gemini" class="{% if not settings.gemini_enabled %}hidden{% endif %} bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs px-4 py-2 rounded-xl flex items-center gap-2 shadow-lg transition-all">
+                <i class="fas fa-robot"></i> <span id="btn-open-gemini-label">AI Чат</span>
             </button>
-            {% endif %}
         </div>
         
         <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-2">
@@ -1519,26 +2095,59 @@ ADMIN_HTML = """
             <div class="admin-card p-5 rounded-2xl flex flex-col gap-4">
                 <h3 class="text-sm text-indigo-400 font-black uppercase border-b border-zinc-800 pb-2">Налаштування AI & Токени</h3>
                 
-                <div class="flex items-center justify-between">
+                <div class="flex flex-wrap items-center justify-between gap-2">
                     <label class="flex items-center gap-3 cursor-pointer">
                         <input type="checkbox" id="setting-gemini-enabled" class="rounded bg-zinc-950 border-zinc-700 text-indigo-600 focus:ring-0 w-4 h-4" {% if settings.gemini_enabled %}checked{% endif %}>
                         <span class="text-xs font-bold text-zinc-300">Увімкнути AI Функціонал</span>
-                        <div class="mb-3 mt-3">
-    <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Активна Модель Gemini</label>
-    <select id="setting-gemini-model" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 text-zinc-200 text-xs focus:outline-none focus:border-indigo-500">
-        <option value="gemini-1.5-flash" {% if settings.gemini_model == 'gemini-1.5-flash' or not settings.gemini_model %}selected{% endif %}>Gemini 1.5 Flash (Швидка та дешева)</option>
-        <option value="gemini-1.5-pro" {% if settings.gemini_model == 'gemini-1.5-pro' %}selected{% endif %}>Gemini 1.5 Pro (Потужна та розумна)</option>
-        <option value="gemini-1.0-pro" {% if settings.gemini_model == 'gemini-1.0-pro' %}selected{% endif %}>Gemini 1.0 Pro (Базова)</option>
-    </select>
-</div>
                     </label>
                     <label class="flex items-center gap-2 cursor-pointer">
                         <input type="checkbox" id="setting-gemini-autoreply" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500 focus:ring-0 w-4 h-4" {% if settings.gemini_autoreply %}checked{% endif %}>
                         <span class="text-[10px] font-bold text-emerald-400">Авто-відповідь на відгуки</span>
                     </label>
                 </div>
+
+                {% if settings.migrated_from_model %}
+                <div class="bg-amber-500/10 border border-amber-500/30 text-amber-300 rounded-xl p-2.5 text-[10px] leading-relaxed">
+                    <i class="fas fa-triangle-exclamation mr-1"></i>
+                    Застарілу модель <strong>{{ settings.migrated_from_model }}</strong> (вимкнена Google API) автоматично замінено на <strong>{{ settings.gemini_model }}</strong>. Натисніть «Зберегти конфігурацію».
+                </div>
+                {% endif %}
+
+                <div class="space-y-2 p-3 bg-zinc-900/70 border border-zinc-800 rounded-xl">
+                    <div class="flex items-center justify-between gap-2">
+                        <label for="setting-gemini-model" class="block text-[10px] font-bold text-zinc-400 uppercase">Активна Модель (Gemma 4 / Gemini)</label>
+                        <button type="button" onclick="fetchAvailableModels()" id="btn-fetch-models" class="bg-zinc-800 hover:bg-zinc-700 text-indigo-300 px-2 py-1 rounded-lg text-[9px] font-bold transition-all flex items-center gap-1">
+                            <i class="fas fa-rotate"></i> Оновити з API
+                        </button>
+                    </div>
+                    <select id="setting-gemini-model" onchange="toggleCustomModelInput()" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 text-zinc-200 text-xs focus:outline-none focus:border-indigo-500">
+                        <optgroup label="Gemma 4 (Google AI Studio — Open)">
+                            <option value="gemma-4-26b-a4b-it" {% if settings.gemini_model == 'gemma-4-26b-a4b-it' or not settings.gemini_model %}selected{% endif %}>Gemma 4 26B A4B (Швидка, рекомендована)</option>
+                            <option value="gemma-4-31b-it" {% if settings.gemini_model == 'gemma-4-31b-it' %}selected{% endif %}>Gemma 4 31B (Максимальна якість)</option>
+                        </optgroup>
+                        <optgroup label="Gemini 3 (Стабільні та швидкі)">
+                            <option value="gemini-3.5-flash-lite" {% if settings.gemini_model == 'gemini-3.5-flash-lite' %}selected{% endif %}>Gemini 3.5 Flash-Lite (Найшвидша)</option>
+                            <option value="gemini-3.6-flash" {% if settings.gemini_model == 'gemini-3.6-flash' %}selected{% endif %}>Gemini 3.6 Flash (Збалансована)</option>
+                            <option value="gemini-3.8-flash" {% if settings.gemini_model == 'gemini-3.8-flash' %}selected{% endif %}>Gemini 3.8 Flash (Потужна Flash)</option>
+                        </optgroup>
+                        <optgroup label="Gemini 4 (Флагмани)">
+                            <option value="gemini-helium" {% if settings.gemini_model == 'gemini-helium' %}selected{% endif %}>Gemini Helium (Швидкий Gemini 4)</option>
+                            <option value="gemini-4-neon" {% if settings.gemini_model == 'gemini-4-neon' %}selected{% endif %}>Gemini 4 Neon (Топовий швидкий)</option>
+                            <option value="gemini-4-carbon" {% if settings.gemini_model == 'gemini-4-carbon' %}selected{% endif %}>Gemini 4 Carbon (Найпотужніший)</option>
+                        </optgroup>
+                        <optgroup label="Legacy (Старі проєкти)">
+                            <option value="gemini-2.5-flash-lite" {% if settings.gemini_model == 'gemini-2.5-flash-lite' %}selected{% endif %}>Gemini 2.5 Flash-Lite (Legacy)</option>
+                        </optgroup>
+                        <option value="custom">Власний Model ID...</option>
+                    </select>
+                    <input type="text" id="setting-gemini-custom-model" placeholder="Наприклад: gemma-4-26b-a4b-it" class="hidden w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-zinc-200 text-xs focus:outline-none focus:border-indigo-500">
+                    <label class="flex items-center gap-2 cursor-pointer pt-1">
+                        <input type="checkbox" id="setting-gemini-fallback" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500 focus:ring-0 w-3.5 h-3.5" {% if settings.gemini_model_fallback != False %}checked{% endif %}>
+                        <span class="text-[10px] text-zinc-400">Авто-резерв (перемикати на іншу модель Gemma 4 / Gemini при збої або ліміті)</span>
+                    </label>
+                </div>
                 
-                <div class="space-y-2 mb-2 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
+                <div class="space-y-2 mb-1 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
                     <span class="text-[9px] font-black uppercase tracking-widest text-zinc-500 block mb-1">Доступ до даних (Контекст ШІ)</span>
                     <div class="grid grid-cols-2 gap-2">
                         <label class="flex items-center gap-2 text-[10px] text-zinc-300"><input type="checkbox" id="gemini-acc-menu" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_menu %}checked{% endif %}> Меню та продажі</label>
@@ -1551,13 +2160,23 @@ ADMIN_HTML = """
                 <div class="border border-zinc-800 rounded-xl overflow-hidden bg-zinc-950/50">
                     <div class="bg-zinc-900 border-b border-zinc-800 p-2 flex justify-between items-center">
                         <span class="text-[10px] font-bold text-zinc-400 uppercase">API Ключі (Fallback-масив)</span>
-                        <button onclick="addApiKeyRow()" class="bg-indigo-600/20 text-indigo-400 hover:bg-indigo-600/40 px-2 py-1 rounded text-[10px] font-bold transition-all">+ Додати ключ</button>
+                        <button type="button" onclick="addApiKeyRow()" class="bg-indigo-600/20 text-indigo-400 hover:bg-indigo-600/40 px-2 py-1 rounded text-[10px] font-bold transition-all">+ Додати ключ</button>
                     </div>
-                    <div id="api-keys-container" class="p-2 space-y-2 max-h-[150px] overflow-y-auto hide-scroll">
+                    <div id="api-keys-container" class="p-2 space-y-2 max-h-[160px] overflow-y-auto hide-scroll">
+                    </div>
+                    <div class="px-3 py-1.5 bg-zinc-900/50 border-t border-zinc-800/80 text-[9px] text-zinc-500">
+                        Офіційні ключі Google AI Studio (старі <code class="text-zinc-400">AIza...</code> та нові <code class="text-zinc-400">AQ. ...</code>) працюють і для <strong>Gemma 4</strong>, і для <strong>Gemini</strong>.
                     </div>
                 </div>
+
+                <div id="ai-test-status" class="hidden rounded-xl p-2.5 text-[10px] leading-relaxed border"></div>
                 
-                <button onclick="saveSystemSettings()" class="bg-indigo-600 hover:bg-indigo-500 px-4 py-3 rounded-xl text-white font-bold text-xs transition-all w-max mt-auto">Зберегти конфігурацію</button>
+                <div class="flex flex-wrap gap-2 mt-auto">
+                    <button type="button" onclick="saveSystemSettings()" class="bg-indigo-600 hover:bg-indigo-500 px-4 py-3 rounded-xl text-white font-bold text-xs transition-all">Зберегти конфігурацію</button>
+                    <button type="button" onclick="testAiConnection()" id="btn-test-ai" class="bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 px-4 py-3 rounded-xl text-emerald-300 font-bold text-xs transition-all flex items-center gap-1.5">
+                        <i class="fas fa-plug"></i> Перевірити AI
+                    </button>
+                </div>
             </div>
 
             <div class="admin-card p-5 rounded-2xl">
@@ -1595,9 +2214,10 @@ ADMIN_HTML = """
 
     <div id="gemini-chat-modal" class="draggable-window gemini-resizer hidden bg-zinc-950 border border-indigo-500 rounded-2xl flex flex-col shadow-2xl" style="top: 15%; right: 5%; width: 400px; height: 550px;">
         <div id="gemini-chat-header" class="bg-zinc-900 border-b border-zinc-800 p-3 flex justify-between items-center drag-header select-none rounded-t-2xl">
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-2 min-w-0">
                 <i class="fas fa-robot text-indigo-400"></i>
-                <span class="text-xs font-black text-zinc-200 uppercase tracking-widest">Gemini Аналітик</span>
+                <span class="text-xs font-black text-zinc-200 uppercase tracking-widest">AI Аналітик</span>
+                <span id="gemini-chat-model-badge" class="text-[9px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 px-2 py-0.5 rounded-full truncate max-w-[160px]">{{ settings.gemini_model or 'gemma-4-26b-a4b-it' }}</span>
             </div>
             <div class="flex gap-1.5">
                 <button onclick="toggleMinimizeGemini()" class="text-zinc-500 hover:text-indigo-400 font-bold bg-zinc-800 px-2.5 py-1 rounded-lg text-xs transition-colors"><i class="fas fa-minus"></i></button>
@@ -2202,20 +2822,38 @@ ADMIN_HTML = """
 
         function escapeHtml(str) { if(!str) return ''; return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;"); }
 
-        // --- ЛОГІКА ДИНАМІЧНИХ API КЛЮЧІВ ---
+        // --- ЛОГІКА ДИНАМІЧНИХ API КЛЮЧІВ ТА МОДЕЛЕЙ (GEMMA 4 / GEMINI) ---
+        function getKeyPlaceholder(provider) {
+            if (provider === 'gemini' || provider === 'gemma') return 'AIza... або AQ. ... (Google AI Studio)';
+            if (provider === 'dall-e') return 'sk-...';
+            return 'API ключ...';
+        }
+
+        function getKeyTypeBadge(provider, keyVal) {
+            const k = (keyVal || '').trim();
+            if (!k) return '';
+            if (provider === 'gemini' || provider === 'gemma') {
+                if (k.startsWith('AQ.')) return '<span class="text-[8px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-bold shrink-0">AQ</span>';
+                if (k.startsWith('AIza')) return '<span class="text-[8px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold shrink-0">AIza</span>';
+            }
+            return '';
+        }
+
         function renderApiKeys() {
             const container = document.getElementById('api-keys-container');
             if(!container) return;
             container.innerHTML = systemApiKeys.map((k, index) => `
                 <div class="flex gap-2 items-center bg-zinc-950 p-2 rounded-lg border border-zinc-800">
-                    <input type="checkbox" ${k.active ? 'checked' : ''} onchange="updateApiKey(${index}, 'active', this.checked)" class="rounded bg-zinc-900 border-zinc-700 text-indigo-500 w-3 h-3 cursor-pointer">
-                    <select onchange="updateApiKey(${index}, 'provider', this.value)" class="bg-zinc-900 text-zinc-300 text-[10px] p-1.5 rounded border border-zinc-800 focus:outline-none focus:border-indigo-500">
-                        <option value="gemini" ${k.provider === 'gemini' ? 'selected' : ''}>Gemini</option>
+                    <input type="checkbox" ${k.active ? 'checked' : ''} onchange="updateApiKey(${index}, 'active', this.checked)" class="rounded bg-zinc-900 border-zinc-700 text-indigo-500 w-3 h-3 cursor-pointer shrink-0">
+                    <select onchange="updateApiKey(${index}, 'provider', this.value); renderApiKeys();" class="bg-zinc-900 text-zinc-300 text-[10px] p-1.5 rounded border border-zinc-800 focus:outline-none focus:border-indigo-500 shrink-0">
+                        <option value="gemini" ${k.provider === 'gemini' ? 'selected' : ''}>Gemini / Gemma</option>
+                        <option value="gemma" ${k.provider === 'gemma' ? 'selected' : ''}>Gemma 4</option>
                         <option value="dall-e" ${k.provider === 'dall-e' ? 'selected' : ''}>DALL-E</option>
                         <option value="nanobanana" ${k.provider === 'nanobanana' ? 'selected' : ''}>Nano Banana</option>
                     </select>
-                    <input type="text" value="${k.key}" onchange="updateApiKey(${index}, 'key', this.value)" placeholder="sk-..." class="flex-1 bg-zinc-900 text-zinc-300 text-[10px] p-1.5 rounded border border-zinc-800 focus:outline-none focus:border-indigo-500">
-                    <button onclick="removeApiKey(${index})" class="text-red-500 hover:text-red-400 px-1"><i class="fas fa-times text-xs"></i></button>
+                    <input type="text" value="${escapeHtml(k.key || '')}" oninput="updateApiKey(${index}, 'key', this.value)" onchange="updateApiKey(${index}, 'key', this.value)" placeholder="${getKeyPlaceholder(k.provider)}" class="flex-1 min-w-0 bg-zinc-900 text-zinc-300 text-[10px] p-1.5 rounded border border-zinc-800 focus:outline-none focus:border-indigo-500">
+                    ${getKeyTypeBadge(k.provider, k.key)}
+                    <button type="button" onclick="removeApiKey(${index})" class="text-red-500 hover:text-red-400 px-1 shrink-0"><i class="fas fa-times text-xs"></i></button>
                 </div>
             `).join('') || '<p class="text-zinc-500 text-[10px] text-center p-2">Додайте свій перший API ключ</p>';
         }
@@ -2226,6 +2864,7 @@ ADMIN_HTML = """
         }
 
         function updateApiKey(index, field, value) {
+            if (!systemApiKeys[index]) return;
             systemApiKeys[index][field] = value;
         }
 
@@ -2234,10 +2873,148 @@ ADMIN_HTML = """
             renderApiKeys();
         }
 
+        function toggleCustomModelInput() {
+            const sel = document.getElementById('setting-gemini-model');
+            const customInput = document.getElementById('setting-gemini-custom-model');
+            if (!sel || !customInput) return;
+            if (sel.value === 'custom') {
+                customInput.classList.remove('hidden');
+            } else {
+                customInput.classList.add('hidden');
+            }
+        }
+
+        function getSelectedModelValue() {
+            const sel = document.getElementById('setting-gemini-model');
+            const customInput = document.getElementById('setting-gemini-custom-model');
+            if (!sel) return 'gemma-4-26b-a4b-it';
+            if (sel.value === 'custom') {
+                return (customInput ? customInput.value.trim() : '') || 'gemma-4-26b-a4b-it';
+            }
+            return sel.value || 'gemma-4-26b-a4b-it';
+        }
+
+        function syncModelSelectorInitial() {
+            const sel = document.getElementById('setting-gemini-model');
+            const customInput = document.getElementById('setting-gemini-custom-model');
+            if (!sel || typeof rawSettings === 'undefined') return;
+            const saved = (rawSettings.gemini_model || 'gemma-4-26b-a4b-it').trim();
+            const exists = Array.from(sel.options).some(opt => opt.value === saved);
+            if (exists) {
+                sel.value = saved;
+            } else {
+                sel.value = 'custom';
+                if (customInput) customInput.value = saved;
+            }
+            toggleCustomModelInput();
+            updateAiUiLabels(!!rawSettings.gemini_enabled, saved);
+        }
+
+        function updateAiUiLabels(enabled, modelName) {
+            const btn = document.getElementById('btn-open-gemini');
+            const btnLabel = document.getElementById('btn-open-gemini-label');
+            const badge = document.getElementById('gemini-chat-model-badge');
+            const modelText = modelName || 'gemma-4-26b-a4b-it';
+            if (btn) btn.classList.toggle('hidden', !enabled);
+            if (btnLabel) {
+                const shortName = modelText.startsWith('gemma-4') ? 'Gemma 4' : (modelText.startsWith('gemini') ? 'Gemini' : 'AI');
+                btnLabel.textContent = `AI Чат (${shortName})`;
+            }
+            if (badge) badge.textContent = modelText;
+        }
+
+        function showAiStatus(kind, htmlMessage) {
+            const box = document.getElementById('ai-test-status');
+            if (!box) return;
+            box.className = 'rounded-xl p-2.5 text-[10px] leading-relaxed border';
+            if (kind === 'loading') box.classList.add('bg-indigo-500/10', 'border-indigo-500/30', 'text-indigo-200');
+            else if (kind === 'ok') box.classList.add('bg-emerald-500/10', 'border-emerald-500/30', 'text-emerald-200');
+            else box.classList.add('bg-red-500/10', 'border-red-500/30', 'text-red-200');
+            box.innerHTML = htmlMessage;
+            box.classList.remove('hidden');
+        }
+
+        function testAiConnection() {
+            const btn = document.getElementById('btn-test-ai');
+            if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
+            const model = getSelectedModelValue();
+            const fallback = document.getElementById('setting-gemini-fallback').checked;
+            showAiStatus('loading', `<i class="fas fa-spinner fa-spin mr-1"></i> Перевіряю підключення до <strong>${escapeHtml(model)}</strong>...`);
+            socket.emit('admin_test_ai', {
+                gemini_model: model,
+                gemini_model_fallback: fallback,
+                api_keys: systemApiKeys
+            });
+        }
+
+        function fetchAvailableModels() {
+            const btn = document.getElementById('btn-fetch-models');
+            if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
+            showAiStatus('loading', '<i class="fas fa-spinner fa-spin mr-1"></i> Завантажую список моделей з Google AI Studio API...');
+            socket.emit('admin_list_ai_models', { api_keys: systemApiKeys });
+        }
+
+        socket.on('admin_ai_test_result', (data) => {
+            const btn = document.getElementById('btn-test-ai');
+            if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
+            if (data.ok) {
+                const fbNote = data.used_fallback ? `<br><span class="text-amber-300">Використано резервну модель замість ${escapeHtml(data.primary_model)}.</span>` : '';
+                showAiStatus('ok', `<i class="fas fa-check-circle mr-1"></i> Працює! Модель: <strong>${escapeHtml(data.model_used)}</strong> • ${data.latency_ms} мс<br>Відповідь: «${escapeHtml(data.reply)}»${fbNote}`);
+            } else {
+                showAiStatus('error', `<i class="fas fa-circle-xmark mr-1"></i> Помилка (${data.latency_ms || 0} мс): ${escapeHtml(data.msg)}`);
+            }
+        });
+
+        socket.on('admin_ai_models_result', (data) => {
+            const btn = document.getElementById('btn-fetch-models');
+            if (btn) { btn.disabled = false; btn.classList.remove('opacity-60'); }
+            if (!data.ok) {
+                showAiStatus('error', `<i class="fas fa-circle-xmark mr-1"></i> ${escapeHtml(data.msg)}`);
+                return;
+            }
+            const sel = document.getElementById('setting-gemini-model');
+            if (!sel) return;
+            const prev = getSelectedModelValue();
+            const groups = {};
+            (data.models || []).forEach(m => {
+                const g = m.group || 'Інші';
+                if (!groups[g]) groups[g] = [];
+                groups[g].push(m);
+            });
+            let html = '';
+            Object.keys(groups).forEach(g => {
+                html += `<optgroup label="${escapeHtml(g)} (доступні вашому ключу)">`;
+                groups[g].forEach(m => {
+                    const extra = m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id;
+                    html += `<option value="${escapeHtml(m.id)}">${escapeHtml(extra)}</option>`;
+                });
+                html += '</optgroup>';
+            });
+            html += '<option value="custom">Власний Model ID...</option>';
+            sel.innerHTML = html;
+            if (Array.from(sel.options).some(opt => opt.value === prev)) {
+                sel.value = prev;
+            } else if (data.models && data.models.length > 0) {
+                const gemma4 = data.models.find(m => m.id.startsWith('gemma-4'));
+                sel.value = gemma4 ? gemma4.id : data.models[0].id;
+            }
+            toggleCustomModelInput();
+            showAiStatus('ok', `<i class="fas fa-check-circle mr-1"></i> Завантажено <strong>${(data.models || []).length}</strong> активних моделей із вашого API-ключа! Не забудьте натиснути «Зберегти конфігурацію».`);
+        });
+
+        socket.on('settings_updated', (data) => {
+            if (!data) return;
+            updateAiUiLabels(!!data.gemini_enabled, data.gemini_model);
+        });
+
         function saveSystemSettings() {
+            const enabled = document.getElementById('setting-gemini-enabled').checked;
+            const model = getSelectedModelValue();
+            const fallback = document.getElementById('setting-gemini-fallback').checked;
             socket.emit('admin_save_settings', {
-                gemini_enabled: document.getElementById('setting-gemini-enabled').checked,
-                gemini_model: document.getElementById('setting-gemini-model').value,
+                gemini_enabled: enabled,
+                gemini_model: model,
+                gemini_model_fallback: fallback,
                 api_keys: systemApiKeys,
                 gemini_autoreply: document.getElementById('setting-gemini-autoreply').checked,
                 gemini_access_menu: document.getElementById('gemini-acc-menu').checked,
@@ -2245,8 +3022,13 @@ ADMIN_HTML = """
                 gemini_access_reviews: document.getElementById('gemini-acc-reviews').checked,
                 gemini_access_archive: document.getElementById('gemini-acc-archive').checked
             });
+            updateAiUiLabels(enabled, model);
             showAlert('Налаштування системи успішно збережено!');
         }
+
+        window.addEventListener('DOMContentLoaded', () => {
+            syncModelSelectorInitial();
+        });
 
         socket.on('users_sync', (users) => { systemUsers = users; renderUsersList(); showAlert('Дані користувачів оновлено'); resetUserForm(); });
 
@@ -2275,7 +3057,7 @@ ADMIN_HTML = """
         function resetUserForm() { document.getElementById('user-original-pw').value = ''; document.getElementById('user-pw').value = ''; ['orders', 'menu', 'monitoring', 'map', 'analytics', 'reviews', 'archive'].forEach(id => { document.getElementById('perm-view_' + id).checked = false; }); }
         function deleteUser(pw) { showConfirm(`Видалити доступ для пароля ${pw}?`, () => { socket.emit('admin_delete_user', { password: pw }); }); }
 
-        // --- ЛОГІКА GEMINI ЧАТУ ТА ПІДСВІЧУВАННЯ ---
+        // --- ЛОГІКА AI ЧАТУ (GEMMA 4 / GEMINI) ТА ПІДСВІЧУВАННЯ ---
         function openGeminiChat() { document.getElementById('gemini-chat-modal').classList.remove('hidden'); }
         function closeGeminiChat() { document.getElementById('gemini-chat-modal').classList.add('hidden'); }
         function toggleMinimizeGemini() { document.getElementById('gemini-chat-modal').classList.toggle('gemini-minimized'); }
@@ -2311,30 +3093,37 @@ ADMIN_HTML = """
             socket.emit('chat_gemini', { message: msg });
         }
 
-        function addChatMessage(text, sender) {
+        function addChatMessage(text, sender, metaText = '') {
             const history = document.getElementById('gemini-chat-history'); const isUser = sender === 'user';
             const parsedText = isUser ? escapeHtml(text) : marked.parse(text);
-            const msgHtml = `<div class="flex flex-col gap-1 ${isUser ? 'items-end' : 'items-start'}"><div class="gemini-msg ${isUser ? 'bg-indigo-600 text-white rounded-tr-none' : 'bg-zinc-900 border border-indigo-500/30 text-zinc-200 rounded-tl-none shadow-[0_0_10px_rgba(99,102,241,0.1)]'} text-xs p-3 rounded-xl max-w-[85%]">${parsedText}</div></div>`;
+            const metaHtml = metaText ? `<span class="text-[9px] text-zinc-500 px-1">${escapeHtml(metaText)}</span>` : '';
+            const msgHtml = `<div class="flex flex-col gap-1 ${isUser ? 'items-end' : 'items-start'}"><div class="gemini-msg ${isUser ? 'bg-indigo-600 text-white rounded-tr-none' : 'bg-zinc-900 border border-indigo-500/30 text-zinc-200 rounded-tl-none shadow-[0_0_10px_rgba(99,102,241,0.1)]'} text-xs p-3 rounded-xl max-w-[85%]">${parsedText}</div>${metaHtml}</div>`;
             history.innerHTML += msgHtml; history.scrollTop = history.scrollHeight;
         }
 
         socket.on('gemini_chat_reply', (data) => {
             document.getElementById('gemini-loading').classList.add('hidden');
-            let msg = data.msg;
+            let msg = data.msg || '';
 
-            // Шукаємо теги підсвічування
-            const reviewRegex = /\[HIGHLIGHT_REVIEW:([a-zA-Z0-9]+)\]/g;
-            const orderRegex = /\[HIGHLIGHT_ORDER:([a-zA-Z0-9]+)\]/g;
+            // Шукаємо теги підсвічування (стійко до пробілів, регістру та зворотних лапок від Gemma 4)
+            const reviewRegex = /`?\[\s*HIGHLIGHT_REVIEW\s*:\s*([a-zA-Z0-9_-]+)\s*\]`?/gi;
+            const orderRegex = /`?\[\s*HIGHLIGHT_ORDER\s*:\s*([a-zA-Z0-9_-]+)\s*\]`?/gi;
             
             let match;
             while ((match = reviewRegex.exec(msg)) !== null) highlightDomElement('review', match[1]);
             while ((match = orderRegex.exec(msg)) !== null) highlightDomElement('order', match[1]);
             
             // Очищаємо текст від цих системних тегів перед рендером
-            msg = msg.replace(/\[HIGHLIGHT_REVIEW:[a-zA-Z0-9]+\]/g, '');
-            msg = msg.replace(/\[HIGHLIGHT_ORDER:[a-zA-Z0-9]+\]/g, '');
+            msg = msg.replace(/`?\[\s*HIGHLIGHT_REVIEW\s*:\s*[a-zA-Z0-9_-]+\s*\]`?/gi, '');
+            msg = msg.replace(/`?\[\s*HIGHLIGHT_ORDER\s*:\s*[a-zA-Z0-9_-]+\s*\]`?/gi, '');
 
-            addChatMessage(msg, 'bot');
+            let metaText = '';
+            if (data.model) {
+                metaText = data.used_fallback ? `резерв: ${data.model}` : data.model;
+                const badge = document.getElementById('gemini-chat-model-badge');
+                if (badge) badge.textContent = data.model;
+            }
+            addChatMessage(msg.trim(), 'bot', metaText);
         });
 
         socket.on('gemini_chat_error', (data) => {
@@ -2476,8 +3265,8 @@ ERROR_404_HTML = """
             document.getElementById('loading').classList.add('hidden');
             let msg = data.msg;
             
-            // Шукаємо тег редиректу: [REDIRECT:5]
-            const redirectRegex = /\[REDIRECT:(\d+)\]/g;
+            // Шукаємо тег редиректу: [REDIRECT:5] (стійко до пробілів, регістру та зворотних лапок)
+            const redirectRegex = /`?\[\s*REDIRECT\s*:\s*(\d+)\s*\]`?/gi;
             let match = redirectRegex.exec(msg);
             
             if (match) {
