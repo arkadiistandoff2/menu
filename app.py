@@ -6,6 +6,7 @@ import re
 import ssl
 import time
 import json
+import base64
 import random
 import hashlib
 import threading
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from bson.objectid import ObjectId
-from flask import Flask, request, render_template_string, session, redirect, url_for, jsonify
+from flask import Flask, request, render_template_string, session, redirect, url_for, jsonify, Response
 from flask_socketio import SocketIO, emit, join_room
 from pymongo import MongoClient
 
@@ -37,6 +38,20 @@ MASTER_PASSWORD = os.environ.get('MASTER_PASSWORD', 'sonia')
 DEFAULT_AI_MODEL = "gemma-4-26b-a4b-it"
 DEFAULT_CAFE_NAME = "Nexus Cafe"
 VALID_THEMES = {"dark", "light", "wood", "sakura", "cyberpunk", "neon", "dark-retro", "matrix", "ocean"}
+
+NANO_BANANA_MODELS = [
+    {"id": "gemini-2.5-flash-image", "label": "Nano Banana (gemini-2.5-flash-image — швидка)"},
+    {"id": "gemini-3.1-flash-image-preview", "label": "Nano Banana 2 (gemini-3.1-flash-image-preview)"},
+    {"id": "gemini-3-pro-image-preview", "label": "Nano Banana Pro (gemini-3-pro-image-preview — якість)"},
+    {"id": "imagen-3.0-generate-002", "label": "Imagen 3 (imagen-3.0-generate-002)"},
+]
+
+IMAGE_GEN_PROVIDERS = {
+    "nano_banana": "Nano Banana (Google Gemini Image)",
+    "cloudflare": "Cloudflare Workers AI (FLUX.1 / FLUX.2 / SDXL)",
+    "nvidia": "NVIDIA NIM (FLUX.1-schnell / Stable Diffusion)",
+    "pollinations": "Pollinations.ai (SANA / Flux)",
+}
 
 DEFAULT_HEADER_BUTTONS_ORDER = ["reviews", "waiter", "orders", "ai"]
 DEFAULT_SECTION_ORDER = ["brand_bar", "category_bar", "menu_grid"]
@@ -73,11 +88,55 @@ DEFAULT_AI_PERMISSIONS = {
     "ai_perm_order_status": True,
     "ai_perm_directives": True,
     "ai_perm_cafe_name": True,
+    "ai_perm_image_gen": False,
+    "ai_perm_image_search": True,
+    "ai_perm_design_studio": True,
+    "ai_perm_timers": True,
+    "ai_perm_theme_control": True,
+    "ai_perm_recommendations": True,
+}
+
+DEFAULT_IMAGE_SETTINGS = {
+    "image_gen_enabled": False,
+    "image_gen_provider": "nano_banana",
+    "nano_banana_model": "gemini-2.5-flash-image",
+    "nano_banana_token": "",
+    "cf_account_id": "",
+    "cf_api_token": "",
+    "cf_image_model": "@cf/black-forest-labs/flux-1-schnell",
+    "nvidia_api_key": "",
+    "nvidia_image_model": "black-forest-labs/flux.1-schnell",
+    "pollinations_api_key": "",
+    "pollinations_model": "flux",
+}
+
+DEFAULT_AI_PROFILES = {
+    "ai_admin_model": "",
+    "ai_admin_prompt": "",
+    "ai_client_model": "",
+    "ai_client_prompt": "",
+    "ai_404_model": "",
+    "ai_404_prompt": "",
+    "ai_404_enabled": True,
+    "ai_design_model": "",
+}
+
+DEFAULT_BACKUP_DB_SETTINGS = {
+    "backup_mongo_uri": "",
+    "backup_mongo_db": "cafe_db_backup",
+    "backup_mongo_auto_sync": False,
+    "backup_mongo_last_sync": "",
+    "backup_mongo_last_status": "",
 }
 
 DEFAULT_ROTATION_MODELS = ["gemini-3.5-flash-lite", "gemma-4-26b-a4b-it"]
 _ai_rotation_lock = threading.Lock()
 _ai_rotation_counter = 0
+
+backup_client = None
+backup_db = None
+_active_flash_tasks = {}  # target_key -> {"stop": bool}
+_scheduler_started = False
 
 try:
     client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
@@ -106,6 +165,9 @@ try:
             "order_skip_payment": False,
             "ui_config": dict(DEFAULT_UI_CONFIG),
             **DEFAULT_AI_PERMISSIONS,
+            **DEFAULT_IMAGE_SETTINGS,
+            **DEFAULT_AI_PROFILES,
+            **DEFAULT_BACKUP_DB_SETTINGS,
         })
     else:
         patch = {}
@@ -125,9 +187,10 @@ try:
             patch["order_skip_payment"] = False
         if not isinstance(existing_settings.get("ui_config"), dict):
             patch["ui_config"] = dict(DEFAULT_UI_CONFIG)
-        for pk, pv in DEFAULT_AI_PERMISSIONS.items():
-            if pk not in existing_settings:
-                patch[pk] = pv
+        for group in (DEFAULT_AI_PERMISSIONS, DEFAULT_IMAGE_SETTINGS, DEFAULT_AI_PROFILES, DEFAULT_BACKUP_DB_SETTINGS):
+            for pk, pv in group.items():
+                if pk not in existing_settings:
+                    patch[pk] = pv
         if patch:
             db.settings.update_one({"_id": "system"}, {"$set": patch})
 
@@ -761,6 +824,65 @@ def extract_json_tag(text, tag_name):
         except Exception:
             return None, cleaned
 
+def extract_all_json_tags(text, tag_name):
+    """Витягує ВСІ входження JSON-тегу [TAG_NAME:{...}] або [TAG_NAME:[...]] з тексту."""
+    results = []
+    working = text or ""
+    for _ in range(60):  # безпечний ліміт для масового додавання 20-50 страв
+        payload, new_working = extract_json_tag(working, tag_name)
+        if payload is None and new_working == working:
+            break
+        if payload is not None:
+            results.append(payload)
+        working = new_working
+    return results, working
+
+def extract_json_array_tag(text, tag_name):
+    """Витягує тег виду [TAG_NAME:[...]] (наприклад для масового додавання страв)."""
+    if not text:
+        return None, ""
+    pattern = re.compile(rf"`?\[\s*{re.escape(tag_name)}\s*:\s*\[", flags=re.IGNORECASE)
+    match = pattern.search(text)
+    if not match:
+        return None, text
+    start_tag = match.start()
+    pos = match.end() - 1  # позиція '['
+    n = len(text)
+    depth = 0
+    in_string = False
+    escape = False
+    end_json = -1
+    for i in range(pos, n):
+        ch = text[i]
+        if escape:
+            escape = False
+            continue
+        if ch == '\\' and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if not in_string:
+            if ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+                if depth == 0:
+                    end_json = i + 1
+                    break
+    if end_json == -1:
+        return None, text[:start_tag].strip()
+    raw_json = text[pos:end_json]
+    after = text[end_json:]
+    close_match = re.match(r"^\s*\]`?", after)
+    end_tag = end_json + (close_match.end() if close_match else 0)
+    cleaned = (text[:start_tag] + " " + text[end_tag:]).strip()
+    try:
+        return json.loads(raw_json), cleaned
+    except Exception:
+        return None, cleaned
+
 def strip_bare_tag(text, tag_name):
     if not text:
         return False, ""
@@ -770,18 +892,62 @@ def strip_bare_tag(text, tag_name):
     return found, cleaned
 
 def clean_ai_visible_reply(text):
-    """Прибирає будь-які залишкові службові теги, зайві пробіли та сторонні назви брендів."""
+    """Прибирає будь-які залишкові службові теги (включно з вкладеним JSON), зайві пробіли та сторонні назви брендів."""
     if not text:
         return ""
     known_tags = [
         "ORDER_JSON", "ADMIN_NOTE", "SET_THEME", "GO_CATEGORY",
-        "HIGHLIGHT_ITEM", "CALL_WAITER", "MINIMIZE_CHAT", "SHOW_ORDERS"
+        "HIGHLIGHT_ITEM", "CALL_WAITER", "MINIMIZE_CHAT", "SHOW_ORDERS",
+        "SET_CLIENT_DIRECTIVE", "UPDATE_MENU_ITEM", "ADD_MENU_ITEM",
+        "BULK_ADD_MENU", "DELETE_MENU_ITEM", "SET_ORDER_STATUS",
+        "SET_CAFE_NAME", "OPEN_TABLE", "OPEN_DEVICE_CHAT",
+        "HIGHLIGHT_MENU_ITEM", "HIGHLIGHT_ORDER", "HIGHLIGHT_REVIEW",
+        "SCHEDULE_TASK", "SET_GLOBAL_THEME", "FLASH_THEME", "REVERT_THEME",
+        "RECOMMEND_DISH", "SEARCH_IMAGES", "GENERATE_IMAGE",
+        "DESIGN_DRAFT", "ADD_PLUGIN", "REDIRECT"
     ]
     cleaned = text
     for tag in known_tags:
-        _, cleaned = extract_json_tag(cleaned, tag)
+        _, cleaned = extract_all_json_tags(cleaned, tag)
+        _, cleaned = extract_json_array_tag(cleaned, tag)
         _, cleaned = strip_bare_tag(cleaned, tag)
-    # Прибрати будь-який випадковий залишок виду [SOMETHING_TAG:...]
+    # Додаткове агресивне очищення будь-яких [UPPER_TAG:{...}] або [UPPER_TAG:[...]]
+    for _ in range(30):
+        m = re.search(r"`?\[\s*[A-Z][A-Z0-9_]{3,}\s*:\s*[\{\[]", cleaned)
+        if not m:
+            break
+        start = m.start()
+        opener = cleaned[m.end() - 1]
+        closer = '}' if opener == '{' else ']'
+        depth = 0
+        in_str = False
+        esc = False
+        end_pos = -1
+        for i in range(m.end() - 1, len(cleaned)):
+            ch = cleaned[i]
+            if esc:
+                esc = False
+                continue
+            if ch == '\\' and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if not in_str:
+                if ch == opener:
+                    depth += 1
+                elif ch == closer:
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = i + 1
+                        break
+        if end_pos == -1:
+            cleaned = cleaned[:start].strip()
+            break
+        cm = re.match(r"^\s*\]`?", cleaned[end_pos:])
+        end_pos += cm.end() if cm else 0
+        cleaned = (cleaned[:start] + " " + cleaned[end_pos:]).strip()
     cleaned = re.sub(r"`?\[\s*[A-Z_]{4,}\s*(?::[^\]]*)?\]`?", "", cleaned)
     # Прибрати нав'язливе закінчення типу (Чек #5 створено)
     cleaned = re.sub(r"\(\s*Чек\s*#?\d+\s*створено\s*\)", "", cleaned, flags=re.IGNORECASE)
@@ -790,6 +956,561 @@ def clean_ai_visible_reply(text):
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
+
+# ==============================================================================
+# 2.0. ІНТЕРНЕТ-ПОШУК КАРТИНОК, ГЕНЕРАЦІЯ (NANO BANANA / CF / NVIDIA / POLLINATIONS)
+# ==============================================================================
+def search_food_images_online(query, limit=3):
+    """Безкоштовний пошук реальних фото страв в інтернеті (Wikimedia Commons + Openverse + fallback)."""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    results = []
+    headers = {"User-Agent": "NexusCafe-SofterX/2.0 (contact@nexuscafe.local)"}
+
+    # 1. Wikimedia Commons API (безкоштовно, без ключа)
+    try:
+        params = urllib.parse.urlencode({
+            "action": "query",
+            "generator": "search",
+            "gsrnamespace": "6",
+            "gsrsearch": f"{q} food",
+            "gsrlimit": str(max(4, limit * 2)),
+            "prop": "imageinfo",
+            "iiprop": "url|mime|size",
+            "iiurlwidth": "800",
+            "format": "json",
+        })
+        url = f"https://commons.wikimedia.org/w/api.php?{params}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8, context=SSL_CONTEXT) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        pages = (data.get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            infos = page.get("imageinfo") or []
+            if not infos:
+                continue
+            info = infos[0]
+            mime = str(info.get("mime") or "")
+            if not mime.startswith("image/") or "svg" in mime:
+                continue
+            img_url = info.get("thumburl") or info.get("url") or ""
+            if img_url and img_url not in results:
+                results.append(img_url)
+            if len(results) >= limit:
+                return results
+    except Exception:
+        pass
+
+    # 2. Openverse API (безкоштовний пошук Creative Commons фото)
+    if len(results) < limit:
+        try:
+            params = urllib.parse.urlencode({"q": q, "page_size": str(max(4, limit * 2))})
+            url = f"https://api.openverse.org/v1/images/?{params}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8, context=SSL_CONTEXT) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            for item in (data.get("results") or []):
+                u = str(item.get("url") or "").strip()
+                if u.startswith("http") and u not in results:
+                    results.append(u)
+                if len(results) >= limit:
+                    return results
+        except Exception:
+            pass
+
+    # 3. Fallback — Pollinations.ai швидке фото без ключа (працює як пряме посилання)
+    if not results:
+        enc = urllib.parse.quote(f"appetizing restaurant food photo, {q}, studio lighting, no text")
+        results.append(f"https://image.pollinations.ai/prompt/{enc}?width=768&height=512&nologo=true")
+    return results[:limit]
+
+def _get_image_generation_token(settings, provider):
+    if provider == "nano_banana":
+        tok = str(settings.get("nano_banana_token") or "").strip()
+        if tok:
+            return tok
+        keys = get_active_ai_keys()
+        return keys[0]["key"] if keys else ""
+    if provider == "cloudflare":
+        return str(settings.get("cf_api_token") or "").strip()
+    if provider == "nvidia":
+        return str(settings.get("nvidia_api_key") or "").strip()
+    if provider == "pollinations":
+        return str(settings.get("pollinations_api_key") or "").strip()
+    return ""
+
+def generate_ai_image(prompt, settings=None, provider=None, model=None):
+    """Генерує картинку через Nano Banana, Cloudflare Workers AI, NVIDIA NIM або Pollinations.ai."""
+    s = settings or get_system_settings()
+    if not s.get("image_gen_enabled") or not s.get("ai_perm_image_gen"):
+        return {"ok": False, "error": "Генерація зображень вимкнена. Увімкніть дозвіл у Налаштуваннях -> Генерація зображень."}
+    prov = (provider or s.get("image_gen_provider") or "nano_banana").strip().lower()
+    p_text = str(prompt or "").strip()
+    if not p_text:
+        return {"ok": False, "error": "Порожній опис зображення."}
+
+    try:
+        # 1. Nano Banana (Google Gemini / Imagen)
+        if prov == "nano_banana":
+            token = _get_image_generation_token(s, "nano_banana")
+            if not token:
+                return {"ok": False, "error": "Не вказано токен Nano Banana (або Gemini API ключ)."}
+            mdl = (model or s.get("nano_banana_model") or "gemini-2.5-flash-image").strip()
+            if mdl.startswith("imagen-"):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(mdl)}:predict"
+                payload = {"instances": [{"prompt": p_text}], "parameters": {"sampleCount": 1}}
+                status, raw = _send_google_request(url, token, payload=payload, timeout=60, use_query_key=True)
+                if status != 200:
+                    return {"ok": False, "error": f"Nano Banana Imagen ({status}): {raw[:220]}"}
+                data = json.loads(raw)
+                preds = data.get("predictions") or []
+                if preds and preds[0].get("bytesBase64Encoded"):
+                    b64 = preds[0]["bytesBase64Encoded"]
+                    return {"ok": True, "url": f"data:image/png;base64,{b64}", "provider": "nano_banana", "model": mdl}
+                return {"ok": False, "error": "Nano Banana не повернула зображення."}
+            else:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(mdl)}:generateContent"
+                payload = {
+                    "contents": [{"parts": [{"text": f"Generate a high-quality photo: {p_text}"}]}],
+                    "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+                }
+                status, raw = _send_google_request(url, token, payload=payload, timeout=60, use_query_key=True)
+                if status != 200:
+                    return {"ok": False, "error": f"Nano Banana ({status}): {raw[:220]}"}
+                data = json.loads(raw)
+                for cand in (data.get("candidates") or []):
+                    for part in ((cand.get("content") or {}).get("parts") or []):
+                        inline = part.get("inlineData") or part.get("inline_data")
+                        if inline and inline.get("data"):
+                            mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+                            return {"ok": True, "url": f"data:{mime};base64,{inline['data']}", "provider": "nano_banana", "model": mdl}
+                return {"ok": False, "error": "Модель відповіла без зображення."}
+
+        # 2. Cloudflare Workers AI (FLUX.1 [schnell], FLUX.2, SDXL)
+        if prov == "cloudflare":
+            acc_id = str(s.get("cf_account_id") or "").strip()
+            token = str(s.get("cf_api_token") or "").strip()
+            mdl = (model or s.get("cf_image_model") or "@cf/black-forest-labs/flux-1-schnell").strip()
+            if not acc_id or not token:
+                return {"ok": False, "error": "Вкажіть Cloudflare Account ID та API Token у налаштуваннях."}
+            url = f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(acc_id)}/ai/run/{mdl}"
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"prompt": p_text}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60, context=SSL_CONTEXT) as resp:
+                ctype = resp.headers.get("Content-Type", "")
+                raw_bytes = resp.read()
+            if "application/json" in ctype:
+                j = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                img_b64 = ((j.get("result") or {}).get("image") or "")
+                if img_b64:
+                    return {"ok": True, "url": f"data:image/png;base64,{img_b64}", "provider": "cloudflare", "model": mdl}
+                return {"ok": False, "error": f"Cloudflare AI: {str(j)[:220]}"}
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            return {"ok": True, "url": f"data:image/png;base64,{b64}", "provider": "cloudflare", "model": mdl}
+
+        # 3. NVIDIA NIM (FLUX.1-schnell, Stable Diffusion)
+        if prov == "nvidia":
+            token = str(s.get("nvidia_api_key") or "").strip()
+            mdl = (model or s.get("nvidia_image_model") or "black-forest-labs/flux.1-schnell").strip()
+            if not token:
+                return {"ok": False, "error": "Вкажіть NVIDIA NIM API Key у налаштуваннях."}
+            url = f"https://ai.api.nvidia.com/v1/genai/{mdl}"
+            body = {"prompt": p_text, "cfg_scale": 5, "steps": 4, "seed": random.randint(1, 999999)}
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60, context=SSL_CONTEXT) as resp:
+                j = json.loads(resp.read().decode("utf-8", errors="replace"))
+            artifacts = j.get("artifacts") or []
+            if artifacts and artifacts[0].get("base64"):
+                return {"ok": True, "url": f"data:image/jpeg;base64,{artifacts[0]['base64']}", "provider": "nvidia", "model": mdl}
+            return {"ok": False, "error": f"NVIDIA NIM не повернув зображення: {str(j)[:180]}"}
+
+        # 4. Pollinations.ai (SANA / Flux)
+        if prov == "pollinations":
+            mdl = (model or s.get("pollinations_model") or "flux").strip()
+            tok = str(s.get("pollinations_api_key") or "").strip()
+            enc = urllib.parse.quote(p_text)
+            q_url = f"https://image.pollinations.ai/prompt/{enc}?model={urllib.parse.quote(mdl)}&width=768&height=512&nologo=true"
+            if tok:
+                q_url += f"&token={urllib.parse.quote(tok)}"
+            return {"ok": True, "url": q_url, "provider": "pollinations", "model": mdl}
+
+        return {"ok": False, "error": f"Невідомий провайдер генерації: {prov}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+# ==============================================================================
+# 2.0b. ЗАПАСНА БАЗА MONGODB (РЕЗЕРВНЕ КОПІЮВАННЯ / FAILOVER)
+# ==============================================================================
+SYNC_COLLECTIONS = ["menu", "orders", "reviews", "settings", "ai_notes", "ai_directives", "ai_chats", "ai_admin_chats", "ai_404_summaries", "ai_timers", "design_drafts", "design_plugins", "waiter_calls"]
+
+def connect_backup_mongo(uri=None, db_name=None):
+    global backup_client, backup_db
+    s = get_system_settings()
+    b_uri = (uri if uri is not None else s.get("backup_mongo_uri") or "").strip()
+    b_db_name = (db_name if db_name is not None else s.get("backup_mongo_db") or "cafe_db_backup").strip() or "cafe_db_backup"
+    if not b_uri:
+        return None, "Не вказано URI запасної MongoDB"
+    try:
+        cli = MongoClient(b_uri, serverSelectionTimeoutMS=5000)
+        cli.admin.command("ping")
+        backup_client = cli
+        backup_db = cli[b_db_name]
+        return backup_db, ""
+    except Exception as e:
+        return None, str(e)
+
+def sync_to_backup_mongo():
+    target_db, err = connect_backup_mongo()
+    if target_db is None:
+        return {"ok": False, "error": err}
+    copied = {}
+    try:
+        for coll in SYNC_COLLECTIONS:
+            docs = list(db[coll].find())
+            target_db[coll].delete_many({})
+            if docs:
+                target_db[coll].insert_many(docs)
+            copied[coll] = len(docs)
+        now_s = get_kyiv_time_str()
+        status_msg = f"Синхронізовано {sum(copied.values())} док. ({len(copied)} кол.)"
+        db.settings.update_one({"_id": "system"}, {"$set": {"backup_mongo_last_sync": now_s, "backup_mongo_last_status": status_msg}})
+        return {"ok": True, "counts": copied, "time": now_s, "status": status_msg}
+    except Exception as e:
+        db.settings.update_one({"_id": "system"}, {"$set": {"backup_mongo_last_status": f"Помилка: {e}"}})
+        return {"ok": False, "error": str(e)}
+
+# ==============================================================================
+# 2.0c. УЗАГАЛЬНЕННЯ ЧАТІВ 404 (ЩОБ НЕ ЗАЙМАТИ МІСЦЕ В MONGODB)
+# ==============================================================================
+def append_404_chat_and_summarize(session_key, user_msg, ai_reply, keys=None):
+    """Зберігає коротке узагальнення переписок зі сторінки 404 у db.ai_404_summaries (1 компактний документ)."""
+    try:
+        doc = db.ai_404_summaries.find_one({"_id": "global_404"}) or {"_id": "global_404", "summary": "", "total_turns": 0, "recent": []}
+        recent = list(doc.get("recent") or [])
+        recent.append({"t": get_kyiv_time_short(), "u": str(user_msg)[:160], "a": str(ai_reply)[:160]})
+        recent = recent[-8:]
+        total = int(doc.get("total_turns") or 0) + 1
+        old_sum = str(doc.get("summary") or "").strip()
+
+        new_sum = old_sum
+        if keys and (total % 2 == 0 or len(old_sum) == 0):
+            try:
+                rec_txt = "\n".join([f"- Гість: {x['u']} | AI: {x['a']}" for x in recent])
+                sum_prompt = (
+                    f"Попереднє коротке зведення 404-чатів: {old_sum or 'ще немає'}\n"
+                    f"Нові репліки на сторінці 404:\n{rec_txt}\n\n"
+                    "Онови коротке узагальнення (макс 2-3 речення українською): що найчастіше шукали/питали гості на сторінці 404 та які столики згадували. Без зайвих слів."
+                )
+                s_res = ask_gemini_api(sum_prompt, keys, max_output_tokens=200, temperature=0.2, plain_text=True)
+                if s_res:
+                    new_sum = clean_ai_visible_reply(s_res)[:600]
+            except Exception:
+                pass
+        if not new_sum:
+            new_sum = f"Всього звернень 404: {total}. Останнє: «{str(user_msg)[:100]}»."
+
+        db.ai_404_summaries.update_one(
+            {"_id": "global_404"},
+            {"$set": {
+                "summary": new_sum,
+                "total_turns": total,
+                "recent": recent[-4:],
+                "updated_at": get_kyiv_time_str(),
+            }},
+            upsert=True,
+        )
+    except Exception as e:
+        print(f"404 summary err: {e}")
+
+def get_404_chats_summary():
+    try:
+        doc = db.ai_404_summaries.find_one({"_id": "global_404"})
+        if not doc:
+            return {"summary": "Поки що переписок на сторінці 404 не було.", "total_turns": 0, "recent": []}
+        return {
+            "summary": doc.get("summary", ""),
+            "total_turns": doc.get("total_turns", 0),
+            "recent": doc.get("recent", []),
+            "updated_at": doc.get("updated_at", ""),
+        }
+    except Exception:
+        return {"summary": "", "total_turns": 0, "recent": []}
+
+# ==============================================================================
+# 2.0d. ПЛАНУВАЛЬНИК ТАЙМЕРІВ AI (MONGODB) + МИГАННЯ ТЕМ / РЕКОМЕНДАЦІЇ
+# ==============================================================================
+def _emit_to_target(target, event_name, payload):
+    """Відправляє подію всім ('all') або конкретному столику ('table:1' / '1')."""
+    tgt = str(target or "all").strip().lower()
+    if tgt in ("all", "*"):
+        socketio.emit(event_name, {**payload, "uuid": "all"})
+        return 1
+    t_num = tgt.replace("table:", "").replace("стіл", "").strip()
+    matched = 0
+    for uid, dev in list(active_devices.items()):
+        if str(dev.get("table", "")).strip() == t_num:
+            socketio.emit(event_name, {**payload, "uuid": uid})
+            matched += 1
+    if matched == 0:
+        # fallback broadcast tagged by table
+        socketio.emit(event_name, {**payload, "uuid": f"table:{t_num}", "target_table": t_num})
+    return matched
+
+def stop_theme_flash(target="all"):
+    key = str(target or "all").strip().lower()
+    if key in _active_flash_tasks:
+        _active_flash_tasks[key]["stop"] = True
+
+def start_theme_flash(target="all", themes=None, interval_sec=1.0, duration_sec=10.0, restore_previous=True):
+    """Мигає темами кожні interval_sec секунд протягом duration_sec секунд."""
+    valid_list = [t for t in (themes or ["dark", "neon", "cyberpunk", "sakura", "light", "matrix"]) if str(t).lower() in VALID_THEMES]
+    if len(valid_list) < 2:
+        valid_list = ["dark", "neon", "cyberpunk", "light"]
+    interval_sec = max(0.3, min(60.0, float(interval_sec or 1.0)))
+    duration_sec = max(1.0, min(600.0, float(duration_sec or 10.0)))
+    key = str(target or "all").strip().lower()
+    stop_theme_flash(key)
+    token = {"stop": False}
+    _active_flash_tasks[key] = token
+
+    # Короткий запис у MongoDB
+    try:
+        db.ai_timers.insert_one({
+            "kind": "flash_theme",
+            "target": key,
+            "interval_sec": interval_sec,
+            "duration_sec": duration_sec,
+            "themes": valid_list,
+            "status": "running",
+            "created_at": get_kyiv_time_str(),
+        })
+    except Exception:
+        pass
+
+    def _runner():
+        started = time.time()
+        idx = 0
+        while not token["stop"] and (time.time() - started) < duration_sec:
+            theme = valid_list[idx % len(valid_list)]
+            _emit_to_target(key, "client_puppet_action", {
+                "type": "theme_flash",
+                "payload": theme,
+                "save_prev": (idx == 0),
+            })
+            idx += 1
+            eventlet.sleep(interval_sec)
+        if restore_previous and not token["stop"]:
+            _emit_to_target(key, "client_puppet_action", {
+                "type": "revert_theme",
+                "payload": True,
+            })
+        if _active_flash_tasks.get(key) is token:
+            _active_flash_tasks.pop(key, None)
+
+    eventlet.spawn(_runner)
+
+def execute_scheduled_task(task_doc):
+    """Виконує збережене в MongoDB завдання за таймером."""
+    action = str(task_doc.get("action") or "").strip().lower()
+    payload = task_doc.get("payload") or {}
+    note = ""
+    try:
+        if action in ("show_menu_item", "enable_menu_item"):
+            name = str(payload.get("name") or "").strip().lower()
+            item_id = str(payload.get("id") or "").strip()
+            target_doc = None
+            if item_id:
+                try:
+                    target_doc = db.menu.find_one({"_id": ObjectId(item_id)})
+                except Exception:
+                    pass
+            if not target_doc and name:
+                target_doc = next((i for i in db.menu.find() if name in str(i.get("name", "")).lower()), None)
+            if target_doc:
+                db.menu.update_one({"_id": target_doc["_id"]}, {"$set": {"available": True}})
+                socketio.emit("menu_sync", get_all_menu())
+                note = f"Страва «{target_doc.get('name')}» стала доступною"
+        elif action == "hide_menu_item":
+            name = str(payload.get("name") or "").strip().lower()
+            target_doc = next((i for i in db.menu.find() if name and name in str(i.get("name", "")).lower()), None)
+            if target_doc:
+                db.menu.update_one({"_id": target_doc["_id"]}, {"$set": {"available": False}})
+                socketio.emit("menu_sync", get_all_menu())
+                note = f"Страва «{target_doc.get('name')}» прихована"
+        elif action == "add_menu_item":
+            nm = str(payload.get("name") or "").strip()
+            if nm:
+                img = str(payload.get("image") or "").strip()
+                if not img:
+                    found = search_food_images_online(nm, limit=1)
+                    img = found[0] if found else ""
+                db.menu.insert_one({
+                    "name": nm,
+                    "category": str(payload.get("category") or "Інше").strip(),
+                    "price": float(payload.get("price") or 0),
+                    "description": str(payload.get("description") or "").strip(),
+                    "image": img,
+                    "available": True,
+                })
+                socketio.emit("menu_sync", get_all_menu())
+                note = f"Додано страву «{nm}»"
+        elif action == "set_theme":
+            theme = str(payload.get("theme") or "dark").strip().lower()
+            target = str(payload.get("target") or "all").strip()
+            if theme in VALID_THEMES:
+                _emit_to_target(target, "client_puppet_action", {"type": "theme", "payload": theme})
+                note = f"Тему {target} змінено на {theme}"
+        elif action == "revert_theme":
+            target = str(payload.get("target") or "all").strip()
+            _emit_to_target(target, "client_puppet_action", {"type": "revert_theme", "payload": True})
+            note = f"Повернуто минулу тему для {target}"
+        elif action == "recommend":
+            target = str(payload.get("target") or "all").strip()
+            msg = str(payload.get("message") or payload.get("dish") or "").strip()
+            if msg:
+                _emit_to_target(target, "client_puppet_action", {"type": "promo_text", "payload": msg})
+                note = f"Рекомендація для {target}: {msg[:60]}"
+        elif action == "flash_theme":
+            start_theme_flash(
+                target=payload.get("target") or "all",
+                themes=payload.get("themes"),
+                interval_sec=payload.get("interval_sec", 1),
+                duration_sec=payload.get("duration_sec", 10),
+                restore_previous=bool(payload.get("restore_previous", True)),
+            )
+            note = "Запущено мигання тем"
+    except Exception as e:
+        note = f"Помилка: {e}"
+    socketio.emit("ai_timers_sync", get_recent_ai_timers(), room="admins")
+    return note
+
+def schedule_ai_task(action, delay_sec=0, payload=None, label="", repeat_interval=0, repeat_duration=0):
+    now_ts = time.time()
+    delay_sec = max(0, float(delay_sec or 0))
+    doc = {
+        "kind": "timer",
+        "action": str(action or "").strip(),
+        "label": str(label or action or "Таймер").strip()[:100],
+        "payload": payload or {},
+        "run_at": now_ts + delay_sec,
+        "run_at_str": (get_kyiv_time() + timedelta(seconds=delay_sec)).strftime("%d.%m %H:%M:%S"),
+        "status": "pending",
+        "repeat_interval": float(repeat_interval or 0),
+        "repeat_duration": float(repeat_duration or 0),
+        "created_at": get_kyiv_time_str(),
+    }
+    ins = db.ai_timers.insert_one(doc)
+    socketio.emit("ai_timers_sync", get_recent_ai_timers(), room="admins")
+    return str(ins.inserted_id)
+
+def get_recent_ai_timers(limit=20):
+    try:
+        rows = list(db.ai_timers.find().sort("created_at", -1).limit(limit))
+        return [serialize_doc(r) for r in rows]
+    except Exception:
+        return []
+
+def start_ai_scheduler():
+    global _scheduler_started
+    if _scheduler_started:
+        return
+    _scheduler_started = True
+
+    def _loop():
+        while True:
+            try:
+                now_ts = time.time()
+                due = list(db.ai_timers.find({"status": "pending", "run_at": {"$lte": now_ts}}).limit(10))
+                for t in due:
+                    db.ai_timers.update_one({"_id": t["_id"]}, {"$set": {"status": "running"}})
+                    res_note = execute_scheduled_task(t)
+                    db.ai_timers.update_one({"_id": t["_id"]}, {"$set": {"status": "done", "result": res_note, "done_at": get_kyiv_time_str()}})
+                    socketio.emit("ai_timers_sync", get_recent_ai_timers(), room="admins")
+            except Exception as e:
+                print(f"Scheduler error: {e}")
+            eventlet.sleep(1.0)
+
+    eventlet.spawn(_loop)
+
+# ==============================================================================
+# 2.0e. DESIGN STUDIO ТА ПЛАГІН-ДВИГУН (ГЛОБАЛЬНИЙ CSS/HTML/JS)
+# ==============================================================================
+def get_active_design_plugins():
+    try:
+        docs = list(db.design_plugins.find({"enabled": True}).sort("order", 1))
+        return [serialize_doc(d) for d in docs]
+    except Exception:
+        return []
+
+def get_all_design_drafts(limit=20):
+    try:
+        docs = list(db.design_drafts.find().sort("updated_at_ts", -1).limit(limit))
+        return [serialize_doc(d) for d in docs]
+    except Exception:
+        return []
+
+def build_design_injection(preview_draft_id=None):
+    """Збирає активні плагіни або чернетку прев'ю для інжекції у клієнтський сайт."""
+    css_parts, html_top, html_bottom, js_parts = [], [], [], []
+    if preview_draft_id:
+        try:
+            d = db.design_drafts.find_one({"_id": ObjectId(preview_draft_id)})
+        except Exception:
+            d = db.design_drafts.find_one({"slug": str(preview_draft_id)})
+        if d:
+            if d.get("custom_css"): css_parts.append(str(d["custom_css"]))
+            if d.get("html_top"): html_top.append(str(d["html_top"]))
+            if d.get("html_bottom"): html_bottom.append(str(d["html_bottom"]))
+            if d.get("custom_js"): js_parts.append(str(d["custom_js"]))
+    else:
+        for p in get_active_design_plugins():
+            if p.get("custom_css"): css_parts.append(f"/* plugin: {p.get('name','')} */\n{p['custom_css']}")
+            if p.get("html_top"): html_top.append(str(p["html_top"]))
+            if p.get("html_bottom"): html_bottom.append(str(p["html_bottom"]))
+            if p.get("custom_js"): js_parts.append(str(p["custom_js"]))
+    return {
+        "css": "\n".join(css_parts),
+        "html_top": "\n".join(html_top),
+        "html_bottom": "\n".join(html_bottom),
+        "js": "\n".join(js_parts),
+    }
+
+def save_design_draft(title, custom_css="", html_top="", html_bottom="", custom_js="", description=""):
+    doc = {
+        "title": str(title or "Новий дизайн").strip()[:100],
+        "description": str(description or "").strip()[:300],
+        "custom_css": str(custom_css or ""),
+        "html_top": str(html_top or ""),
+        "html_bottom": str(html_bottom or ""),
+        "custom_js": str(custom_js or ""),
+        "status": "draft",
+        "updated_at": get_kyiv_time_str(),
+        "updated_at_ts": time.time(),
+    }
+    ins = db.design_drafts.insert_one(doc)
+    return str(ins.inserted_id)
+
+def get_ai_profile_model(surface="admin", settings=None):
+    """Повертає модель для конкретної поверхні: admin | client | 404 | design."""
+    s = settings or get_system_settings()
+    key_map = {
+        "admin": "ai_admin_model",
+        "client": "ai_client_model",
+        "404": "ai_404_model",
+        "design": "ai_design_model",
+    }
+    m = str(s.get(key_map.get(surface, "")) or "").strip()
+    return m if m else (s.get("gemini_model") or DEFAULT_AI_MODEL)
 
 # ==============================================================================
 # 2.1. АДАПТЕР ШІ: GEMMA 4 & GEMINI (GOOGLE AI STUDIO API)
@@ -925,13 +1646,22 @@ def clean_plain_text(text):
         t = t[1:-1].strip()
     return t
 
-def _build_generate_payload(model_name, prompt, system_instruction=None, max_output_tokens=2048, temperature=None, merge_system=False):
+def _build_generate_payload(model_name, prompt, system_instruction=None, max_output_tokens=2048, temperature=None, merge_system=False, image_data_url=None):
     user_text = prompt
     if system_instruction and merge_system:
         user_text = f"{system_instruction.strip()}\n\n{prompt}"
 
+    parts = [{"text": user_text}]
+    if image_data_url and isinstance(image_data_url, str) and image_data_url.startswith("data:image/"):
+        try:
+            header, b64_data = image_data_url.split(",", 1)
+            mime_type = header.split(";")[0].replace("data:", "").strip() or "image/jpeg"
+            parts.append({"inlineData": {"mimeType": mime_type, "data": b64_data}})
+        except Exception:
+            pass
+
     payload = {
-        "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "maxOutputTokens": max_output_tokens,
         }
@@ -982,7 +1712,7 @@ def get_active_ai_keys(api_keys_override=None):
 
 get_active_gemini_keys = get_active_ai_keys
 
-def _call_single_model(model_name, keys_list, prompt, system_instruction=None, max_output_tokens=2048, temperature=None, plain_text=False, timeout=35):
+def _call_single_model(model_name, keys_list, prompt, system_instruction=None, max_output_tokens=2048, temperature=None, plain_text=False, timeout=35, image_data_url=None):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model_name, safe='.-_')}:generateContent"
     last_error = None
     last_code = None
@@ -1004,6 +1734,7 @@ def _call_single_model(model_name, keys_list, prompt, system_instruction=None, m
                     max_output_tokens=max_output_tokens,
                     temperature=temperature,
                     merge_system=merge_system,
+                    image_data_url=image_data_url,
                 )
                 res_data = _send_google_request(
                     url, k, payload=payload, method="POST",
@@ -1082,6 +1813,7 @@ def ask_gemini_api(
     return_meta=False,
     plain_text=False,
     timeout=35,
+    image_data_url=None,
 ):
     settings = get_system_settings()
     rotation_enabled = bool(settings.get("ai_rotation_enabled", False)) and model_override is None
@@ -1126,6 +1858,7 @@ def ask_gemini_api(
             temperature=temperature,
             plain_text=plain_text,
             timeout=timeout,
+            image_data_url=image_data_url,
         )
         if text is not None:
             if return_meta:
@@ -1215,12 +1948,200 @@ def index(table_id=None):
     else:
         table = request.args.get('table', 'Самовивіз')
     cfg = get_public_cafe_config()
+    preview_id = request.args.get('preview_design', '').strip() or None
+    design_inj = build_design_injection(preview_draft_id=preview_id)
     return render_template_string(
         CUSTOMER_HTML,
         table_id=table,
         cafe_name=cfg['cafe_name'],
-        config_json=json.dumps(cfg, ensure_ascii=False)
+        config_json=json.dumps(cfg, ensure_ascii=False),
+        design_css=design_inj.get("css", ""),
+        design_html_top=design_inj.get("html_top", ""),
+        design_html_bottom=design_inj.get("html_bottom", ""),
+        design_js=design_inj.get("js", ""),
+        is_design_preview=bool(preview_id),
     )
+
+@app.route('/api/admin/backup_mongo/test', methods=['POST'])
+def api_backup_mongo_test():
+    if not session.get('admin_logged') or session.get('role') != 'master':
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    data = request.get_json(silent=True) or {}
+    tdb, err = connect_backup_mongo(uri=data.get('uri'), db_name=data.get('db_name'))
+    if tdb is None:
+        return jsonify({'ok': False, 'error': err}), 400
+    return jsonify({'ok': True, 'message': f'Підключено до запасної БД «{tdb.name}»'})
+
+@app.route('/api/admin/backup_mongo/sync', methods=['POST'])
+def api_backup_mongo_sync():
+    if not session.get('admin_logged') or session.get('role') != 'master':
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    return jsonify(sync_to_backup_mongo())
+
+@app.route('/api/admin/image_search', methods=['POST'])
+def api_admin_image_search():
+    if not session.get('admin_logged'):
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    data = request.get_json(silent=True) or {}
+    q = str(data.get('query') or '').strip()
+    lim = max(1, min(8, int(data.get('limit') or 4)))
+    urls = search_food_images_online(q, limit=lim)
+    return jsonify({'ok': True, 'query': q, 'images': urls})
+
+@app.route('/api/admin/image_generate', methods=['POST'])
+def api_admin_image_generate():
+    if not session.get('admin_logged'):
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    data = request.get_json(silent=True) or {}
+    res = generate_ai_image(
+        prompt=data.get('prompt', ''),
+        provider=data.get('provider'),
+        model=data.get('model'),
+    )
+    return jsonify(res), (200 if res.get('ok') else 400)
+
+@app.route('/admin/design-studio')
+def design_studio_page():
+    if not session.get('admin_logged'):
+        return redirect(url_for('login'))
+    settings = get_system_settings()
+    draft_id = request.args.get('draft', '').strip()
+    drafts = get_all_design_drafts(limit=30)
+    plugins = [serialize_doc(p) for p in db.design_plugins.find().sort("order", 1)]
+    active_draft = None
+    if draft_id:
+        try:
+            d = db.design_drafts.find_one({"_id": ObjectId(draft_id)})
+            if d:
+                active_draft = serialize_doc(d)
+        except Exception:
+            pass
+    if not active_draft and drafts:
+        active_draft = drafts[0]
+    return render_template_string(
+        DESIGN_STUDIO_HTML,
+        cafe_name=settings.get("cafe_name") or DEFAULT_CAFE_NAME,
+        drafts=drafts,
+        plugins=plugins,
+        active_draft=active_draft,
+        active_draft_id=(active_draft.get("_id") if active_draft else ""),
+        model_name=get_ai_profile_model("design", settings),
+    )
+
+@app.route('/api/admin/design_studio/drafts', methods=['GET', 'POST'])
+def api_design_studio_drafts():
+    if not session.get('admin_logged'):
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    if request.method == 'GET':
+        return jsonify({'ok': True, 'drafts': get_all_design_drafts(30)})
+    data = request.get_json(silent=True) or {}
+    did = str(data.get('_id') or '').strip()
+    payload = {
+        "title": str(data.get('title') or 'Новий дизайн').strip()[:100],
+        "description": str(data.get('description') or '').strip()[:300],
+        "custom_css": str(data.get('custom_css') or ''),
+        "html_top": str(data.get('html_top') or ''),
+        "html_bottom": str(data.get('html_bottom') or ''),
+        "custom_js": str(data.get('custom_js') or ''),
+        "status": "draft",
+        "updated_at": get_kyiv_time_str(),
+        "updated_at_ts": time.time(),
+    }
+    if did:
+        try:
+            db.design_drafts.update_one({"_id": ObjectId(did)}, {"$set": payload})
+            return jsonify({'ok': True, 'id': did})
+        except Exception:
+            pass
+    ins = db.design_drafts.insert_one(payload)
+    return jsonify({'ok': True, 'id': str(ins.inserted_id)})
+
+@app.route('/api/admin/design_studio/apply', methods=['POST'])
+def api_design_studio_apply():
+    if not session.get('admin_logged'):
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    data = request.get_json(silent=True) or {}
+    did = str(data.get('draft_id') or '').strip()
+    d = None
+    if did:
+        try:
+            d = db.design_drafts.find_one({"_id": ObjectId(did)})
+        except Exception:
+            d = None
+    if not d and not (data.get('custom_css') or data.get('html_top') or data.get('html_bottom') or data.get('custom_js')):
+        return jsonify({'ok': False, 'error': 'Чернетка не знайдена'}), 404
+    plugin_doc = {
+        "name": str(data.get('title') or (d.get('title') if d else 'Global Design')).strip()[:100],
+        "description": str(data.get('description') or (d.get('description') if d else '')).strip()[:300],
+        "custom_css": str(data.get('custom_css') if 'custom_css' in data else (d.get('custom_css', '') if d else '')),
+        "html_top": str(data.get('html_top') if 'html_top' in data else (d.get('html_top', '') if d else '')),
+        "html_bottom": str(data.get('html_bottom') if 'html_bottom' in data else (d.get('html_bottom', '') if d else '')),
+        "custom_js": str(data.get('custom_js') if 'custom_js' in data else (d.get('custom_js', '') if d else '')),
+        "enabled": True,
+        "order": int(time.time()),
+        "applied_at": get_kyiv_time_str(),
+    }
+    if d:
+        existing = db.design_plugins.find_one({"source_draft_id": str(d["_id"])})
+        if existing:
+            db.design_plugins.update_one({"_id": existing["_id"]}, {"$set": plugin_doc})
+            pid = str(existing["_id"])
+        else:
+            plugin_doc["source_draft_id"] = str(d["_id"])
+            pid = str(db.design_plugins.insert_one(plugin_doc).inserted_id)
+        db.design_drafts.update_one({"_id": d["_id"]}, {"$set": {"status": "applied"}})
+    else:
+        pid = str(db.design_plugins.insert_one(plugin_doc).inserted_id)
+    socketio.emit('design_plugins_updated', build_design_injection())
+    return jsonify({'ok': True, 'plugin_id': pid, 'message': 'Дизайн застосовано глобально!'})
+
+@app.route('/api/admin/design_studio/toggle_plugin', methods=['POST'])
+def api_design_studio_toggle_plugin():
+    if not session.get('admin_logged'):
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    data = request.get_json(silent=True) or {}
+    pid = str(data.get('id') or '').strip()
+    enabled = bool(data.get('enabled', True))
+    try:
+        db.design_plugins.update_one({"_id": ObjectId(pid)}, {"$set": {"enabled": enabled}})
+        socketio.emit('design_plugins_updated', build_design_injection())
+        return jsonify({'ok': True})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 400
+
+@app.route('/api/admin/design_studio/delete_plugin', methods=['POST'])
+def api_design_studio_delete_plugin():
+    if not session.get('admin_logged'):
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    data = request.get_json(silent=True) or {}
+    pid = str(data.get('id') or '').strip()
+    try:
+        db.design_plugins.delete_one({"_id": ObjectId(pid)})
+        socketio.emit('design_plugins_updated', build_design_injection())
+        return jsonify({'ok': True})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 400
+
+@app.route('/api/admin/timers', methods=['GET', 'POST'])
+def api_admin_timers():
+    if not session.get('admin_logged'):
+        return jsonify({'ok': False, 'error': 'Немає доступу'}), 403
+    if request.method == 'GET':
+        return jsonify({'ok': True, 'timers': get_recent_ai_timers(30)})
+    data = request.get_json(silent=True) or {}
+    if data.get('cancel_id'):
+        try:
+            db.ai_timers.update_one({"_id": ObjectId(data['cancel_id'])}, {"$set": {"status": "cancelled"}})
+            return jsonify({'ok': True})
+        except Exception as e:
+            return jsonify({'ok': False, 'error': str(e)}), 400
+    tid = schedule_ai_task(
+        action=data.get('action', ''),
+        delay_sec=data.get('delay_sec', 0),
+        payload=data.get('payload') or {},
+        label=data.get('label', ''),
+    )
+    return jsonify({'ok': True, 'id': tid})
 
 @app.route('/api/admin/save_settings', methods=['POST'])
 def api_admin_save_settings():
@@ -1319,6 +2240,13 @@ def _persist_admin_settings(data):
     }
     for pk, pv in DEFAULT_AI_PERMISSIONS.items():
         new_settings[pk] = bool(data.get(pk, cur.get(pk, pv)))
+    for group in (DEFAULT_IMAGE_SETTINGS, DEFAULT_AI_PROFILES, DEFAULT_BACKUP_DB_SETTINGS):
+        for pk, pv in group.items():
+            if pk in data:
+                val = data.get(pk)
+                new_settings[pk] = bool(val) if isinstance(pv, bool) else str(val or "").strip()
+            else:
+                new_settings[pk] = cur.get(pk, pv)
 
     db.settings.update_one({"_id": "system"}, {"$set": new_settings}, upsert=True)
     cur_settings = get_system_settings()
@@ -2133,11 +3061,15 @@ def handle_chat_client_gemini(data):
     )
 
     try:
+        client_extra_prompt = str(settings.get("ai_client_prompt") or "").strip()
+        full_client_sys = f"{client_extra_prompt}\n\n{system_instruction}" if client_extra_prompt else system_instruction
+        client_model_ovr = str(settings.get("ai_client_model") or "").strip() or None
         raw_reply = ask_gemini_api(
             prompt, keys,
-            system_instruction=system_instruction,
+            system_instruction=full_client_sys,
             max_output_tokens=2048,
             temperature=0.55,
+            model_override=client_model_ovr,
             plain_text=True
         )
 
@@ -2451,6 +3383,19 @@ def handle_chat_gemini(data):
     if ai_notes:
         context_blocks.append(f"НОТАТКИ SofterX AI ДЛЯ АДМІНА:\n{json.dumps(ai_notes, ensure_ascii=False)}")
 
+    # Узагальнені переписки зі сторінки 404 (компактно, щоб не займати місце в MongoDB)
+    summary_404 = get_404_chats_summary()
+    if summary_404.get("total_turns", 0) > 0:
+        context_blocks.append(f"УЗАГАЛЬНЕННЯ ЧАТІВ НА СТОРІНЦІ 404 (всього {summary_404['total_turns']} реплік):\n{summary_404['summary']}")
+
+    # Активні / останні таймери AI з MongoDB
+    recent_timers = [
+        {"id": t.get("_id"), "label": t.get("label"), "action": t.get("action"), "status": t.get("status"), "run_at": t.get("run_at_str")}
+        for t in get_recent_ai_timers(12)
+    ]
+    if recent_timers:
+        context_blocks.append(f"ТАЙМЕРИ / ЗАПЛАНОВАНІ ДІЇ (MongoDB):\n{json.dumps(recent_timers, ensure_ascii=False)}")
+
     full_context = "\n\n".join(context_blocks)
 
     perm_menu_edit = bool(settings.get('ai_perm_menu_edit', True))
@@ -2460,70 +3405,92 @@ def handle_chat_gemini(data):
     perm_order_status = bool(settings.get('ai_perm_order_status', True))
     perm_directives = bool(settings.get('ai_perm_directives', True))
     perm_cafe_name = bool(settings.get('ai_perm_cafe_name', True))
+    perm_image_search = bool(settings.get('ai_perm_image_search', True))
+    perm_image_gen = bool(settings.get('ai_perm_image_gen', False)) and bool(settings.get('image_gen_enabled', False))
+    perm_design = bool(settings.get('ai_perm_design_studio', True))
+    perm_timers = bool(settings.get('ai_perm_timers', True))
+    perm_theme = bool(settings.get('ai_perm_theme_control', True))
+    perm_reco = bool(settings.get('ai_perm_recommendations', True))
 
     perms_desc = (
         f"ПОТОЧНІ ПРАВА AI (встановлено власником в адмінці):\n"
-        f"- Редагування страв (назва/ціна/опис/категорія): {'ДОЗВОЛЕНО' if perm_menu_edit else 'ЗАБОРОНЕНО'}\n"
-        f"- Зміна наявності страв (в наявності / немає в наявності): {'ДОЗВОЛЕНО' if perm_menu_avail else 'ЗАБОРОНЕНО'}\n"
-        f"- Додавання нових страв: {'ДОЗВОЛЕНО' if perm_menu_add else 'ЗАБОРОНЕНО'}\n"
+        f"- Редагування страв: {'ДОЗВОЛЕНО' if perm_menu_edit else 'ЗАБОРОНЕНО'}\n"
+        f"- Зміна наявності страв: {'ДОЗВОЛЕНО' if perm_menu_avail else 'ЗАБОРОНЕНО'}\n"
+        f"- Додавання страв (включно з масовим 20+ шт.): {'ДОЗВОЛЕНО' if perm_menu_add else 'ЗАБОРОНЕНО'}\n"
         f"- Видалення страв: {'ДОЗВОЛЕНО' if perm_menu_delete else 'ЗАБОРОНЕНО'}\n"
-        f"- Зміна статусів замовлень (pending/cooking/ready/Закрито): {'ДОЗВОЛЕНО' if perm_order_status else 'ЗАБОРОНЕНО'}\n"
-        f"- Зміна вказівок для клієнтського AI: {'ДОЗВОЛЕНО' if perm_directives else 'ЗАБОРОНЕНО'}\n"
+        f"- Зміна статусів замовлень: {'ДОЗВОЛЕНО' if perm_order_status else 'ЗАБОРОНЕНО'}\n"
+        f"- Вказівки для клієнтського AI: {'ДОЗВОЛЕНО' if perm_directives else 'ЗАБОРОНЕНО'}\n"
         f"- Зміна назви закладу: {'ДОЗВОЛЕНО' if perm_cafe_name else 'ЗАБОРОНЕНО'}\n"
-        "Якщо адміністратор просить дію, яка зараз вимкнена в правах — м'яко та доброзичливо поясни це і підкажи, що перемикач є у вкладці Налаштування -> Права AI.\n"
+        f"- Пошук фото в інтернеті: {'ДОЗВОЛЕНО' if perm_image_search else 'ЗАБОРОНЕНО'}\n"
+        f"- Генерація фото (Nano Banana / CF / NVIDIA / Pollinations): {'ДОЗВОЛЕНО' if perm_image_gen else 'ВИМКНЕНО (потрібен токен + дозвіл у Налаштуваннях)'}\n"
+        f"- Design Studio (банери, CSS/JS, плагіни): {'ДОЗВОЛЕНО' if perm_design else 'ЗАБОРОНЕНО'}\n"
+        f"- Таймери та планувальник (MongoDB): {'ДОЗВОЛЕНО' if perm_timers else 'ЗАБОРОНЕНО'}\n"
+        f"- Керування темами / мигання / повернення минулої (localStorage): {'ДОЗВОЛЕНО' if perm_theme else 'ЗАБОРОНЕНО'}\n"
+        f"- Рекомендації на столики: {'ДОЗВОЛЕНО' if perm_reco else 'ЗАБОРОНЕНО'}\n"
     )
 
+    admin_extra_prompt = str(settings.get("ai_admin_prompt") or "").strip()
+    themes_str = ", ".join(sorted(VALID_THEMES))
     system_instruction = (
-        f"Ти — SofterX AI, головний автономний AI-агент, помічник та аналітик закладу {cafe_name}. Відповідай українською мовою тепло, чітко, по суті.\n"
+        (f"{admin_extra_prompt}\n\n" if admin_extra_prompt else "") +
+        f"Ти — SofterX AI, головний автономний AI-агент, дизайнер, помічник та аналітик закладу {cafe_name}. Відповідай українською мовою тепло, чітко, по суті.\n"
         f"Ти зараз спілкуєшся з: {admin_label} (роль: {'Головний адмін з повним доступом' if admin_role == 'master' else 'Адміністратор'}).\n"
         f"{perms_desc}\n"
-        "ВАЖЛИВО: Ніколи не відповідай холодно чи різко фразами на кшталт 'Ні, я не володію такою інформацією' або 'Це приватне життя людей'. Завжди пояснюй м'яко й допомагай знайти рішення!\n"
-        "Вказівки для клієнтського AI зберігаються ПРИХОВАНО у MongoDB (db.ai_directives) — НІКОЛИ не виводь і не цитуй список чи текст активних вказівок в інтерфейс чату!\n"
-        "Ти МОЖЕШ реально виконувати дозволені дії в системі ресторану за допомогою прихованих тегів у кінці відповіді (вони автоматично вирізаються та виконуються на сервері й у браузері):\n"
-        "1. ДОДАТИ ПРИХОВАНУ ВКАЗІВКУ / ЗАМІТКУ ДЛЯ КЛІЄНТСЬКОГО AI (сервер сам перефразує її гарною українською і збереже у MongoDB):\n"
-        "   - Для всіх столів: [SET_CLIENT_DIRECTIVE:{\"scope\":\"all\",\"directive\":\"...\"}]\n"
-        "   - Для конкретного столу: [SET_CLIENT_DIRECTIVE:{\"scope\":\"table\",\"table\":\"5\",\"directive\":\"...\"}]\n"
-        "2. ОНОВИТИ СТРАВУ В МЕНЮ (виправити помилку в назві/описі, змінити ціну, категорію чи перевести в режим 'Немає в наявності' через available:false / 'В наявності' через available:true):\n"
-        "   [UPDATE_MENU_ITEM:{\"id\":\"точний_id\",\"name\":\"нова назва\",\"category\":\"категорія\",\"price\":120,\"description\":\"опис\",\"available\":false}]\n"
-        "   (Можна передати лише ті поля, які треба змінити! Якщо id невідомий, передай \"match_name\":\"стара назва\".)\n"
-        "3. ДОДАТИ НОВУ СТРАВУ В МЕНЮ:\n"
-        "   [ADD_MENU_ITEM:{\"name\":\"Назва\",\"category\":\"Категорія\",\"price\":100,\"description\":\"Опис\",\"available\":true}]\n"
-        "4. ВИДАЛИТИ СТРАВУ З МЕНЮ:\n"
-        "   [DELETE_MENU_ITEM:{\"id\":\"точний_id\",\"name\":\"Назва\"}]\n"
-        "5. ЗМІНИТИ СТАТУС ЗАМОВЛЕННЯ (статуси: pending, cooking, ready, Закрито):\n"
-        "   [SET_ORDER_STATUS:{\"id\":\"точний_id\",\"order_number\":12,\"status\":\"cooking\"}]\n"
-        "6. ЗМІНИТИ НАЗВУ ЗАКЛАДУ:\n"
-        "   [SET_CAFE_NAME:{\"name\":\"Нова назва\"}]\n"
-        "7. ПЕРЕЙТИ НА СТОЛИК І ПОКАЗАТИ ЙОГО АДМІНУ:\n"
-        "   [OPEN_TABLE:{\"table\":\"5\"}]\n"
-        "8. ВІДКРИТИ ПЕРЕПИСКУ КОНКРЕТНОГО КЛІЄНТА/СТОЛУ:\n"
-        "   [OPEN_DEVICE_CHAT:{\"uuid\":\"client_uuid\",\"table\":\"5\"}]\n"
-        "9. ПІДСВІТИТИ ЕЛЕМЕНТИ В АДМІНЦІ:\n"
-        "   - Замовлення: [HIGHLIGHT_ORDER:точний_id_замовлення]\n"
-        "   - Відгук: [HIGHLIGHT_REVIEW:точний_id_відгуку]\n"
-        "   - Страва в меню: [HIGHLIGHT_MENU_ITEM:точний_id_страви]\n"
+        "ВАЖЛИВО: Ніколи не пиши сирий JSON чи службові теги як видимий текст! Усі дії передавай ТІЛЬКИ у вигляді службових тегів нижче — сервер сам виріже їх, виконає і покаже гарні картки/картинки/кнопки.\n"
+        "Доступні приховані теги (сервер автоматично їх вирізає та виконує):\n"
+        "1. ПРИХОВАНА ВКАЗІВКА ДЛЯ КЛІЄНТСЬКОГО AI:\n"
+        "   [SET_CLIENT_DIRECTIVE:{\"scope\":\"all\",\"directive\":\"...\"}] або {\"scope\":\"table\",\"table\":\"5\",\"directive\":\"...\"}\n"
+        "2. ОНОВИТИ СТРАВУ:\n"
+        "   [UPDATE_MENU_ITEM:{\"id\":\"точний_id\",\"name\":\"...\",\"category\":\"...\",\"price\":120,\"description\":\"...\",\"image\":\"url\",\"available\":false}]\n"
+        "3. ДОДАТИ 1 СТРАВУ (якщо не вказати image_query/image, сервер сам знайде фото в інтернеті!):\n"
+        "   [ADD_MENU_ITEM:{\"name\":\"Назва\",\"category\":\"Категорія\",\"price\":100,\"description\":\"Опис\",\"image_query\":\"english food query\",\"available\":true}]\n"
+        "4. МАСОВО ДОДАТИ БАГАТО СТРАВ (наприклад 20 страв з картинками одразу!):\n"
+        "   [BULK_ADD_MENU:[{\"name\":\"Борщ\",\"category\":\"Перші страви\",\"price\":145,\"description\":\"...\",\"image_query\":\"ukrainian borscht soup\",\"available\":true}, ...]]\n"
+        "5. ВИДАЛИТИ СТРАВУ: [DELETE_MENU_ITEM:{\"id\":\"...\",\"name\":\"...\"}]\n"
+        "6. СТАТУС ЗАМОВЛЕННЯ: [SET_ORDER_STATUS:{\"id\":\"...\",\"order_number\":12,\"status\":\"cooking\"}]\n"
+        "7. НАЗВА ЗАКЛАДУ: [SET_CAFE_NAME:{\"name\":\"Нова назва\"}]\n"
+        "8. ПОШУК КАРТИНОК В ІНТЕРНЕТІ (показати картинки прямо в чаті):\n"
+        "   [SEARCH_IMAGES:{\"query\":\"mint lime lemonade\",\"limit\":3}]\n"
+        "9. ГЕНЕРАЦІЯ КАРТИНКИ (Nano Banana / Cloudflare / NVIDIA / Pollinations — якщо дозволено):\n"
+        "   [GENERATE_IMAGE:{\"prompt\":\"detailed English food photo prompt\",\"dish_name\":\"optional dish name to attach\"}]\n"
+        "10. ТАЙМЕР / ЗАПЛАНОВАНА ДІЯ (зберігається коротко в MongoDB! delay_sec: 300 = 5 хв):\n"
+        "    [SCHEDULE_TASK:{\"action\":\"show_menu_item\",\"delay_sec\":300,\"label\":\"Показати страву через 5 хв\",\"payload\":{\"name\":\"Назва страви\"}}]\n"
+        "    (Підтримуються actions: show_menu_item, hide_menu_item, add_menu_item, set_theme, revert_theme, recommend, flash_theme)\n"
+        f"11. ЗМІНИТИ ТЕМУ ({themes_str}) ДЛЯ ВСІХ АБО СТОЛИКА:\n"
+        "    [SET_GLOBAL_THEME:{\"theme\":\"dark\",\"target\":\"all\"}] або \"target\":\"table:1\"\n"
+        "12. МИГАТИ ТЕМАМИ (напр. кожну 1с протягом 10с на 1 столику):\n"
+        "    [FLASH_THEME:{\"target\":\"table:1\",\"interval_sec\":1,\"duration_sec\":10,\"themes\":[\"dark\",\"neon\",\"cyberpunk\",\"sakura\"]}]\n"
+        "13. ПОВЕРНУТИ МИНУЛУ ТЕМУ (береться з localStorage кожного клієнта, НЕ з MongoDB!):\n"
+        "    [REVERT_THEME:{\"target\":\"all\"}] або \"target\":\"table:1\"\n"
+        "14. РЕКОМЕНДАЦІЯ ГОСТЯМ НА СТОЛИКИ:\n"
+        "    [RECOMMEND_DISH:{\"target\":\"all\",\"dish\":\"Лимонад\",\"message\":\"Спробуйте наш свіжий лимонад М'ята-Лайм!\"}]\n"
+        "15. СПРОЕКТУВАТИ ДИЗАЙН / БАНЕР / ПЛАГІН (створює чернетку + кнопку переходу в окрему Design Studio сторінку):\n"
+        "    [DESIGN_DRAFT:{\"title\":\"Назва\",\"description\":\"Короткий опис\",\"html_top\":\"<div>...</div>\",\"html_bottom\":\"\",\"custom_css\":\"...\",\"custom_js\":\"...\"}]\n"
+        "16. НАВІГАЦІЯ В АДМІНЦІ: [OPEN_TABLE:{\"table\":\"5\"}], [OPEN_DEVICE_CHAT:{\"uuid\":\"...\",\"table\":\"5\"}], [HIGHLIGHT_ORDER:id], [HIGHLIGHT_REVIEW:id], [HIGHLIGHT_MENU_ITEM:id]\n"
         "Правила:\n"
-        "- Коли адмін просить аналіз розмови конкретного клієнта або ВСІХ розмов — глибоко проаналізуй блок 'РОЗМОВИ ГОСТЕЙ З КЛІЄНТСЬКИМ AI'.\n"
-        "- Коли адмін просить зробити страву недоступною/немає в наявності або повернути її — знайди страву і згенеруй UPDATE_MENU_ITEM з \"available\":false або true (НЕ видаляй страву!).\n"
-        "- Коли адмін просить перевести замовлення в інший статус (напр. готується, готово, закрито) — згенеруй SET_ORDER_STATUS.\n"
-        "- Коли адмін передає замітку/правило для клієнтського AI — використай SET_CLIENT_DIRECTIVE і лише коротко підтвердь, що замітку передано.\n"
-        "- Використовуй Markdown у видимій відповіді (списки, заголовки, **жирний**). Ніколи не вигадуй неіснуючі ID та не згадуй Gemini, Gemma чи Google."
+        "- Якщо просять додати 5, 10 чи 20 страв з картинками — використовуй ОДИН тег [BULK_ADD_MENU:[...]] з англійським image_query для кожної страви, а у тексті відповіді просто красиво напиши список або підсумок БЕЗ тегів!\n"
+        "- Якщо прикріплено фото — уважно проаналізуй його!\n"
+        "- Використовуй Markdown у видимій відповіді. Ніколи не згадуй Gemini, Gemma чи Google."
     )
 
+    image_data_url = data.get('image') or None
     prompt = (
         f"ЗАГАЛЬНА СТАТИСТИКА:\n{json.dumps(stats, ensure_ascii=False)}\n\n"
         f"{full_context}\n\n"
         f"ЗАПИТ АДМІНІСТРАТОРА: {user_msg}"
     )
-    
+
     try:
+        admin_model_ovr = str(settings.get("ai_admin_model") or "").strip() or None
         reply, meta = ask_gemini_api(
             prompt, keys,
             system_instruction=system_instruction,
-            max_output_tokens=4096,
+            max_output_tokens=8192,
             temperature=0.35,
+            model_override=admin_model_ovr,
             return_meta=True,
-            plain_text=False
+            plain_text=False,
+            image_data_url=image_data_url,
         )
 
         # Виконуємо всі дозволені реальні дії адмін-агента
@@ -2531,6 +3498,8 @@ def handle_chat_gemini(data):
         admin_actions = []
         action_summaries = []
         denied_summaries = []
+        attached_images = []
+        design_buttons = []
 
         # 1. Вказівка для клієнтського AI (перефразовується українською та зберігається приховано в MongoDB db.ai_directives)
         dir_payload, working = extract_json_tag(working, "SET_CLIENT_DIRECTIVE")
@@ -2611,24 +3580,59 @@ def handle_chat_gemini(data):
                         else:
                             action_summaries.append(f"Страву «{nm}» оновлено в меню")
 
-        # 3. Додавання нової страви в меню
-        add_payload, working = extract_json_tag(working, "ADD_MENU_ITEM")
-        if isinstance(add_payload, dict) and str(add_payload.get("name") or "").strip():
+        # 3. Додавання однієї або БАГАТЬОХ страв (ADD_MENU_ITEM + BULK_ADD_MENU) з авто-пошуком фото!
+        bulk_items = []
+        single_adds, working = extract_all_json_tags(working, "ADD_MENU_ITEM")
+        for sp in single_adds:
+            if isinstance(sp, dict) and str(sp.get("name") or "").strip():
+                bulk_items.append(sp)
+        bulk_arr, working = extract_json_array_tag(working, "BULK_ADD_MENU")
+        if isinstance(bulk_arr, list):
+            for bp in bulk_arr:
+                if isinstance(bp, dict) and str(bp.get("name") or "").strip():
+                    bulk_items.append(bp)
+        if bulk_items:
             if not perm_menu_add:
                 denied_summaries.append("Додавання страв заблоковано правами AI")
             else:
-                new_item = {
-                    "name": str(add_payload.get("name")).strip(),
-                    "category": str(add_payload.get("category") or "Інше").strip(),
-                    "price": float(add_payload.get("price") or 0),
-                    "description": str(add_payload.get("description") or "").strip(),
-                    "image": str(add_payload.get("image") or "").strip(),
-                    "available": bool(add_payload.get("available", True)),
-                }
-                ins = db.menu.insert_one(new_item)
-                socketio.emit('menu_sync', get_all_menu())
-                admin_actions.append({"type": "highlight_menu_item", "id": str(ins.inserted_id)})
-                action_summaries.append(f"Додано страву «{new_item['name']}»")
+                added_names = []
+                last_id = None
+                for raw_item in bulk_items[:40]:
+                    nm = str(raw_item.get("name") or "").strip()
+                    if not nm:
+                        continue
+                    img_url = str(raw_item.get("image") or "").strip()
+                    if not img_url and perm_image_search:
+                        q_img = str(raw_item.get("image_query") or nm).strip()
+                        found_urls = search_food_images_online(q_img, limit=1)
+                        if found_urls:
+                            img_url = found_urls[0]
+                    try:
+                        price_val = float(raw_item.get("price") or 0)
+                    except Exception:
+                        price_val = 0.0
+                    new_item = {
+                        "name": nm,
+                        "category": str(raw_item.get("category") or "Інше").strip(),
+                        "price": price_val,
+                        "description": str(raw_item.get("description") or "").strip(),
+                        "image": img_url,
+                        "available": bool(raw_item.get("available", True)),
+                    }
+                    ins = db.menu.insert_one(new_item)
+                    last_id = str(ins.inserted_id)
+                    added_names.append(nm)
+                    if img_url and len(attached_images) < 12:
+                        attached_images.append({"url": img_url, "caption": nm})
+                if added_names:
+                    socketio.emit('menu_sync', get_all_menu())
+                    if last_id:
+                        admin_actions.append({"type": "highlight_menu_item", "id": last_id})
+                    if len(added_names) == 1:
+                        action_summaries.append(f"Додано страву «{added_names[0]}»")
+                    else:
+                        preview_list = ", ".join(added_names[:5]) + ("..." if len(added_names) > 5 else "")
+                        action_summaries.append(f"Масово додано {len(added_names)} страв з фото: {preview_list}")
 
         # 4. Видалення страви з меню
         del_payload, working = extract_json_tag(working, "DELETE_MENU_ITEM")
@@ -2745,12 +3749,153 @@ def handle_chat_gemini(data):
             admin_actions.append({"type": "highlight_menu_item", "id": mid})
         working = re.sub(r'`?\[\s*HIGHLIGHT_MENU_ITEM\s*:\s*[a-zA-Z0-9_-]+\s*\]`?', '', working, flags=re.IGNORECASE)
 
-        if action_summaries:
-            working = working.strip() + "\n\n**Виконано автоматично:** " + "; ".join(action_summaries) + "."
-        if denied_summaries:
-            working = working.strip() + "\n\n**Обмежено правами AI:** " + "; ".join(denied_summaries) + "."
+        # 8. Пошук картинок в інтернеті
+        search_tags, working = extract_all_json_tags(working, "SEARCH_IMAGES")
+        for sp in search_tags:
+            if not isinstance(sp, dict):
+                continue
+            if not perm_image_search:
+                denied_summaries.append("Пошук картинок заблоковано правами AI")
+                continue
+            q = str(sp.get("query") or "").strip()
+            lim = max(1, min(6, int(sp.get("limit") or 3)))
+            if q:
+                found = search_food_images_online(q, limit=lim)
+                for u in found:
+                    attached_images.append({"url": u, "caption": q})
+                action_summaries.append(f"Знайдено {len(found)} фото для «{q}»")
 
-        final_msg = working.strip()
+        # 9. Генерація картинки (Nano Banana / Cloudflare / NVIDIA / Pollinations)
+        gen_tags, working = extract_all_json_tags(working, "GENERATE_IMAGE")
+        for gp in gen_tags:
+            if not isinstance(gp, dict):
+                continue
+            if not perm_image_gen:
+                denied_summaries.append("Генерацію зображень вимкнено (увімкніть дозвіл + токен у Налаштуваннях)")
+                continue
+            gp_prompt = str(gp.get("prompt") or "").strip()
+            dish_attach = str(gp.get("dish_name") or "").strip()
+            if gp_prompt:
+                g_res = generate_ai_image(gp_prompt, settings=settings)
+                if g_res.get("ok"):
+                    attached_images.append({"url": g_res["url"], "caption": f"AI фото ({g_res.get('model','')})"})
+                    action_summaries.append(f"Згенеровано фото ({g_res.get('provider','')})")
+                    if dish_attach:
+                        d_doc = next((i for i in db.menu.find() if dish_attach.lower() in str(i.get("name", "")).lower()), None)
+                        if d_doc:
+                            db.menu.update_one({"_id": d_doc["_id"]}, {"$set": {"image": g_res["url"]}})
+                            socketio.emit('menu_sync', get_all_menu())
+                            action_summaries.append(f"Прикріплено фото до «{d_doc.get('name')}»")
+                else:
+                    denied_summaries.append(f"Помилка генерації фото: {g_res.get('error')}")
+
+        # 10. Таймери / заплановані дії (зберігаються коротко в MongoDB)
+        sched_tags, working = extract_all_json_tags(working, "SCHEDULE_TASK")
+        for tp in sched_tags:
+            if not isinstance(tp, dict):
+                continue
+            if not perm_timers:
+                denied_summaries.append("Таймери AI вимкнено правами")
+                continue
+            t_action = str(tp.get("action") or "").strip()
+            delay_sec = float(tp.get("delay_sec") or 0)
+            t_label = str(tp.get("label") or t_action).strip()
+            t_payload = tp.get("payload") if isinstance(tp.get("payload"), dict) else {}
+            if t_action:
+                schedule_ai_task(action=t_action, delay_sec=delay_sec, payload=t_payload, label=t_label)
+                mins = round(delay_sec / 60, 1) if delay_sec >= 60 else int(delay_sec)
+                unit = "хв" if delay_sec >= 60 else "с"
+                action_summaries.append(f"Таймер збережено в БД: «{t_label}» (через {mins} {unit})")
+
+        # 11. Глобальна/точкова зміна теми
+        gtheme_tags, working = extract_all_json_tags(working, "SET_GLOBAL_THEME")
+        for gtp in gtheme_tags:
+            if not isinstance(gtp, dict):
+                continue
+            if not perm_theme:
+                denied_summaries.append("Керування темами заблоковано правами AI")
+                continue
+            th = str(gtp.get("theme") or "").strip().lower()
+            tgt = str(gtp.get("target") or "all").strip()
+            if th in VALID_THEMES:
+                _emit_to_target(tgt, "client_puppet_action", {"type": "theme", "payload": th})
+                action_summaries.append(f"Тему для {tgt} змінено на «{th}»")
+
+        # 12. Мигання тем (інтервал + тривалість)
+        flash_tags, working = extract_all_json_tags(working, "FLASH_THEME")
+        for fp in flash_tags:
+            if not isinstance(fp, dict):
+                continue
+            if not perm_theme:
+                denied_summaries.append("Мигання тем заблоковано правами AI")
+                continue
+            tgt = str(fp.get("target") or "all").strip()
+            interval_s = float(fp.get("interval_sec") or 1.0)
+            duration_s = float(fp.get("duration_sec") or 10.0)
+            themes_list = fp.get("themes") if isinstance(fp.get("themes"), list) else None
+            restore_prev = bool(fp.get("restore_previous", True))
+            start_theme_flash(target=tgt, themes=themes_list, interval_sec=interval_s, duration_sec=duration_s, restore_previous=restore_prev)
+            action_summaries.append(f"Запущено мигання тем для {tgt} (кожні {interval_s}с протягом {duration_s}с)")
+
+        # 13. Повернення минулої теми (з localStorage кожного клієнта!)
+        rev_tags, working = extract_all_json_tags(working, "REVERT_THEME")
+        if rev_tags or strip_bare_tag(working, "REVERT_THEME")[0]:
+            _, working = strip_bare_tag(working, "REVERT_THEME")
+            if not perm_theme:
+                denied_summaries.append("Керування темами заблоковано правами AI")
+            else:
+                targets = [str(r.get("target") or "all").strip() for r in rev_tags if isinstance(r, dict)] or ["all"]
+                for tgt in targets:
+                    stop_theme_flash(tgt)
+                    _emit_to_target(tgt, "client_puppet_action", {"type": "revert_theme", "payload": True})
+                    action_summaries.append(f"Надіслано повернення минулої теми (з localStorage) для {tgt}")
+
+        # 14. Рекомендація страви всім або конкретному столику
+        reco_tags, working = extract_all_json_tags(working, "RECOMMEND_DISH")
+        for rp in reco_tags:
+            if not isinstance(rp, dict):
+                continue
+            if not perm_reco:
+                denied_summaries.append("Рекомендації на столики заблоковано правами AI")
+                continue
+            tgt = str(rp.get("target") or "all").strip()
+            msg_r = str(rp.get("message") or "").strip()
+            dish_r = str(rp.get("dish") or "").strip()
+            if not msg_r and dish_r:
+                msg_r = f"Радимо спробувати сьогодні: «{dish_r}»!"
+            if msg_r:
+                _emit_to_target(tgt, "client_puppet_action", {"type": "promo_text", "payload": msg_r})
+                action_summaries.append(f"Рекомендацію надіслано ({tgt}): «{msg_r[:60]}»")
+
+        # 15. Створення чернетки дизайну / банера / плагіна -> кнопка переходу в Design Studio
+        design_tags, working = extract_all_json_tags(working, "DESIGN_DRAFT")
+        for dp in design_tags:
+            if not isinstance(dp, dict):
+                continue
+            if not perm_design:
+                denied_summaries.append("Design Studio заблоковано правами AI")
+                continue
+            d_title = str(dp.get("title") or "Новий дизайн").strip()
+            did = save_design_draft(
+                title=d_title,
+                description=str(dp.get("description") or ""),
+                custom_css=str(dp.get("custom_css") or ""),
+                html_top=str(dp.get("html_top") or ""),
+                html_bottom=str(dp.get("html_bottom") or ""),
+                custom_js=str(dp.get("custom_js") or ""),
+            )
+            design_buttons.append({"id": did, "title": d_title, "url": f"/admin/design-studio?draft={did}"})
+            action_summaries.append(f"Створено чернетку дизайну «{d_title}»")
+
+        # Жорстке фінальне очищення від БУДЬ-ЯКИХ сирих тегів (ADD_MENU_ITEM тощо ніколи не протече!)
+        working = clean_ai_visible_reply(working)
+
+        if action_summaries:
+            working = (working + "\n\n" if working else "") + "**Виконано автоматично:** " + "; ".join(action_summaries) + "."
+        if denied_summaries:
+            working = (working + "\n\n" if working else "") + "**Обмежено / повідомлення:** " + "; ".join(denied_summaries) + "."
+
+        final_msg = working.strip() or "Готово!"
         append_admin_memory(admin_id, 'user', user_msg, admin_label=admin_label, model='', admin_role=admin_role)
         append_admin_memory(admin_id, 'assistant', final_msg, admin_label=admin_label, model=meta['model_used'], admin_role=admin_role)
 
@@ -2759,10 +3904,82 @@ def handle_chat_gemini(data):
             'model': meta['model_used'],
             'used_fallback': meta['used_fallback'],
             'rotation_enabled': meta.get('rotation_enabled', False),
-            'admin_actions': admin_actions
+            'admin_actions': admin_actions,
+            'images': attached_images,
+            'design_buttons': design_buttons,
         }, room=request.sid)
     except Exception as e:
         socketio.emit('gemini_chat_error', {'msg': str(e)}, room=request.sid)
+
+# -- DESIGN STUDIO AI ASSISTANT --
+@socketio.on('chat_design_studio_ai')
+def handle_chat_design_studio_ai(data):
+    if not session.get('admin_logged'):
+        return
+    settings = get_system_settings()
+    cafe_name = settings.get("cafe_name") or DEFAULT_CAFE_NAME
+    keys = get_active_ai_keys()
+    if not settings.get('gemini_enabled') or not keys:
+        socketio.emit('design_studio_ai_error', {'msg': 'ШІ не увімкнено або відсутні API ключі.'}, room=request.sid)
+        return
+    user_msg = (data.get('message') or '').strip()
+    cur_draft = data.get('draft') or {}
+    if not user_msg:
+        return
+
+    sys_inst = (
+        f"Ти — SofterX Design Architect для ресторану {cafe_name}. Ти проектуєш сучасні глобальні зміни сайту: "
+        "банери, промо-блоки, адаптивні сітки, анімації, нові віджети, CSS-теми та JS-плагіни (НЕ просто переставляєш кнопки!).\n"
+        "Завжди відповідай коротко українською мовою і в кінці повертай ОДИН тег:\n"
+        "[DESIGN_DRAFT:{\"title\":\"Назва\",\"description\":\"Що змінено\",\"html_top\":\"HTML блок над меню\",\"html_bottom\":\"HTML блок знизу\",\"custom_css\":\"CSS стилі\",\"custom_js\":\"безпечний JS плагін\"}]\n"
+        "Важливо: використовуй красивий сучасний дизайн (градієнти, rounded-2xl, чітка читабельність на темній/світлій темі). "
+        "Ніколи не згадуй Gemini, Gemma чи Google."
+    )
+    prompt = (
+        f"ПОТОЧНА ЧЕРНЕТКА:\n{json.dumps(cur_draft, ensure_ascii=False)}\n\n"
+        f"ЗАПИТ АДМІНІСТРАТОРА ЩОДО ДИЗАЙНУ: {user_msg}"
+    )
+    try:
+        d_model = str(settings.get("ai_design_model") or "").strip() or None
+        raw = ask_gemini_api(
+            prompt, keys,
+            system_instruction=sys_inst,
+            max_output_tokens=6000,
+            temperature=0.45,
+            model_override=d_model,
+            plain_text=False,
+        )
+        draft_obj, clean_txt = extract_json_tag(raw, "DESIGN_DRAFT")
+        clean_txt = clean_ai_visible_reply(clean_txt)
+        saved_draft = None
+        if isinstance(draft_obj, dict):
+            did = str(cur_draft.get("_id") or "").strip()
+            payload = {
+                "title": str(draft_obj.get("title") or cur_draft.get("title") or "Дизайн").strip()[:100],
+                "description": str(draft_obj.get("description") or "").strip()[:300],
+                "html_top": str(draft_obj.get("html_top") or ""),
+                "html_bottom": str(draft_obj.get("html_bottom") or ""),
+                "custom_css": str(draft_obj.get("custom_css") or ""),
+                "custom_js": str(draft_obj.get("custom_js") or ""),
+                "status": "draft",
+                "updated_at": get_kyiv_time_str(),
+                "updated_at_ts": time.time(),
+            }
+            if did:
+                try:
+                    db.design_drafts.update_one({"_id": ObjectId(did)}, {"$set": payload})
+                    saved_draft = {**payload, "_id": did}
+                except Exception:
+                    did = ""
+            if not did:
+                ins = db.design_drafts.insert_one(payload)
+                saved_draft = {**payload, "_id": str(ins.inserted_id)}
+        socketio.emit('design_studio_ai_reply', {
+            'msg': clean_txt or 'Чернетку оновлено! Натисніть «Тестувати» або «Застосувати».',
+            'draft': saved_draft,
+        }, room=request.sid)
+    except Exception as e:
+        socketio.emit('design_studio_ai_error', {'msg': str(e)}, room=request.sid)
 
 # -- 404 CHAT INTEGRATION --
 @socketio.on('chat_404_gemini')
@@ -2771,14 +3988,16 @@ def handle_chat_404_gemini(data):
     settings = get_system_settings()
     cafe_name = settings.get("cafe_name") or DEFAULT_CAFE_NAME
     keys = get_active_ai_keys()
-    
-    if not settings.get('gemini_enabled') or not keys:
+
+    if not settings.get('ai_404_enabled', True) or not settings.get('gemini_enabled') or not keys:
         socketio.emit('gemini_404_error', {'msg': 'Вибачте, SofterX AI зараз недоступний.'}, room=request.sid)
         return
     if not user_msg:
         return
-        
+
+    extra_404 = str(settings.get("ai_404_prompt") or "").strip()
     system_instruction = (
+        (f"{extra_404}\n\n" if extra_404 else "") +
         f"Ти — SofterX AI, дружній хостес закладу {cafe_name}. Користувач потрапив на неіснуючу сторінку (помилка 404). "
         "Не згадуй Gemini, Gemma чи Google. Відповідай українською мовою, коротко (1-2 речення), без markdown і без роздумів. "
         "Якщо користувач називає номер столика або просить перейти на конкретний стіл (наприклад, 'перекинь на 5 стіл' або просто '5'), "
@@ -2786,14 +4005,18 @@ def handle_chat_404_gemini(data):
     )
     prompt = f"Запит користувача: {user_msg}"
     try:
+        m_404 = str(settings.get("ai_404_model") or "").strip() or None
         reply = ask_gemini_api(
             prompt, keys,
             system_instruction=system_instruction,
             max_output_tokens=2048,
             temperature=0.3,
+            model_override=m_404,
             plain_text=True
         )
         reply = re.sub(r"\b(gemini|gemma|google\s*ai|google)\b", "SofterX AI", reply, flags=re.IGNORECASE).strip()
+        # Компактно узагальнюємо переписку 404 у MongoDB (щоб адмін-AI мав доступ і база не розросталась)
+        eventlet.spawn(append_404_chat_and_summarize, request.sid, user_msg, reply, keys)
         socketio.emit('gemini_404_reply', {'msg': reply}, room=request.sid)
     except Exception as e:
         socketio.emit('gemini_404_error', {'msg': str(e)}, room=request.sid)
@@ -2971,8 +4194,13 @@ CUSTOMER_HTML = """
         }
         .star-btn:active { transform: scale(1.25); }
     </style>
+    <style id="softerx-design-css">{{ design_css | safe }}</style>
 </head>
 <body class="pb-28 relative antialiased" data-theme="dark">
+    {% if is_design_preview %}
+    <div id="design-preview-badge" class="fixed bottom-3 left-3 z-[999] bg-amber-500 text-zinc-950 text-[10px] font-black px-3 py-1 rounded-full shadow-lg">PREVIEW MODE</div>
+    {% endif %}
+    <div id="softerx-design-top">{{ design_html_top | safe }}</div>
 
     <div id="toast-box" class="fixed top-4 left-3 right-3 z-50 hidden bg-zinc-900 border border-zinc-800 p-3.5 rounded-2xl shadow-2xl items-center gap-3 transition-all duration-300">
         <i class="fas fa-info-circle text-indigo-500 text-lg"></i>
@@ -3342,7 +4570,11 @@ CUSTOMER_HTML = """
             if (btn && circles && !btn.contains(e.target) && !circles.contains(e.target)) closeThemeMenu();
         });
 
-        function setTheme(theme) {
+        function setTheme(theme, savePrev = true) {
+            const curTheme = document.body.getAttribute('data-theme') || localStorage.getItem('nexus_theme') || 'dark';
+            if (savePrev && theme && curTheme && curTheme !== theme) {
+                localStorage.setItem('nexus_prev_theme', curTheme);
+            }
             document.body.setAttribute('data-theme', theme);
             localStorage.setItem('nexus_theme', theme);
             document.querySelectorAll('#theme-circles [data-theme-opt]').forEach(btn => {
@@ -3467,11 +4699,22 @@ CUSTOMER_HTML = """
         }
 
         socket.on('client_puppet_action', (data) => {
-            if (data.uuid !== clientUUID && data.uuid !== 'all') return;
+            const matchesTarget = (data.uuid === clientUUID || data.uuid === 'all' || (data.target_table && String(data.target_table) === String(tableId)));
+            if (!matchesTarget) return;
             
             if (data.type === 'theme') {
-                setTheme(data.payload);
+                setTheme(data.payload, true);
                 showToast(`Дизайн змінено на: ${data.payload}`, 'SofterX AI');
+            } else if (data.type === 'theme_flash') {
+                if (data.save_prev) {
+                    const cur = document.body.getAttribute('data-theme') || localStorage.getItem('nexus_theme') || 'dark';
+                    localStorage.setItem('nexus_prev_theme', cur);
+                }
+                setTheme(data.payload, false);
+            } else if (data.type === 'revert_theme') {
+                const prev = localStorage.getItem('nexus_prev_theme') || 'dark';
+                setTheme(prev, false);
+                showToast(`Повернуто минулу тему: ${prev}`, 'SofterX AI');
             } else if (data.type === 'promo_text') {
                 showToast(data.payload, 'Рекомендація від закладу');
             } else if (data.type === 'category') {
@@ -3485,6 +4728,19 @@ CUSTOMER_HTML = """
             } else if (data.type === 'show_orders') {
                 minimizeClientAiModal();
                 openMyOrdersModal();
+            }
+        });
+
+        socket.on('design_plugins_updated', (inj) => {
+            if (!inj) return;
+            const styleEl = document.getElementById('softerx-design-css');
+            if (styleEl) styleEl.textContent = inj.css || '';
+            const topEl = document.getElementById('softerx-design-top');
+            if (topEl) topEl.innerHTML = inj.html_top || '';
+            const botEl = document.getElementById('softerx-design-bottom');
+            if (botEl) botEl.innerHTML = inj.html_bottom || '';
+            if (inj.js) {
+                try { (new Function(inj.js))(); } catch (e) { console.warn('Plugin JS err:', e); }
             }
         });
 
@@ -4033,6 +5289,8 @@ CUSTOMER_HTML = """
             }
         })();
     </script>
+    <div id="softerx-design-bottom">{{ design_html_bottom | safe }}</div>
+    {% if design_js %}<script id="softerx-design-js">try { {{ design_js | safe }} } catch(e) { console.warn('Design plugin JS:', e); }</script>{% endif %}
 </body>
 </html>
 """
@@ -4090,7 +5348,9 @@ ADMIN_HTML = """
             to { opacity: 1; transform: translateY(0) scale(1); }
         }
 
+        .gemini-msg { overflow-wrap: anywhere; word-break: break-word; overflow-x: auto; max-width: 100%; }
         .gemini-msg strong { font-weight: 900; color: #ffffff; }
+        .gemini-msg img { max-width: 100%; border-radius: 0.75rem; margin-top: 0.5rem; }
         
         .gemini-msg ul { list-style-type: disc; padding-left: 1.5rem; margin-top: 0.5rem; margin-bottom: 0.5rem; }
         .gemini-msg ol { list-style-type: decimal; padding-left: 1.5rem; margin-top: 0.5rem; margin-bottom: 0.5rem; }
@@ -4479,7 +5739,86 @@ ADMIN_HTML = """
                         <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-order_status" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_order_status != False %}checked{% endif %}> Змінювати статуси замовлень</label>
                         <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-directives" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_directives != False %}checked{% endif %}> Керувати інструкціями AI</label>
                         <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-cafe_name" class="rounded bg-zinc-950 border-zinc-700 text-amber-500" {% if settings.ai_perm_cafe_name %}checked{% endif %}> Змінювати назву закладу</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-image_search" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500" {% if settings.ai_perm_image_search != False %}checked{% endif %}> Пошук фото в інеті</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-image_gen" class="rounded bg-zinc-950 border-zinc-700 text-pink-500" {% if settings.ai_perm_image_gen %}checked{% endif %}> Генерація фото (AI)</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-design_studio" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_design_studio != False %}checked{% endif %}> Design Studio / плагіни</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-timers" class="rounded bg-zinc-950 border-zinc-700 text-cyan-500" {% if settings.ai_perm_timers != False %}checked{% endif %}> Таймери (MongoDB)</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-theme_control" class="rounded bg-zinc-950 border-zinc-700 text-purple-500" {% if settings.ai_perm_theme_control != False %}checked{% endif %}> Керування темами / мигання</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-recommendations" class="rounded bg-zinc-950 border-zinc-700 text-amber-500" {% if settings.ai_perm_recommendations != False %}checked{% endif %}> Рекомендації на столики</label>
                     </div>
+                </div>
+
+                <!-- ГЕНЕРАЦІЯ ЗОБРАЖЕНЬ: NANO BANANA / CLOUDFLARE / NVIDIA / POLLINATIONS -->
+                <div class="space-y-2.5 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-[9px] font-black uppercase tracking-widest text-pink-400"><i class="fas fa-wand-magic-sparkles mr-1"></i> Генерація зображень (Токени &amp; Моделі)</span>
+                        <label class="flex items-center gap-1.5 text-[10px] text-zinc-200 cursor-pointer">
+                            <input type="checkbox" id="setting-image-gen-enabled" class="rounded bg-zinc-950 border-zinc-700 text-pink-500" {% if settings.image_gen_enabled %}checked{% endif %}> Дозволити
+                        </label>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                            <label class="block text-[9px] font-bold text-zinc-500 uppercase mb-1">Активний провайдер</label>
+                            <select id="setting-image-gen-provider" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[11px] text-zinc-200">
+                                <option value="nano_banana" {% if settings.image_gen_provider == 'nano_banana' or not settings.image_gen_provider %}selected{% endif %}>Nano Banana (Google)</option>
+                                <option value="cloudflare" {% if settings.image_gen_provider == 'cloudflare' %}selected{% endif %}>Cloudflare Workers AI (FLUX / SDXL)</option>
+                                <option value="nvidia" {% if settings.image_gen_provider == 'nvidia' %}selected{% endif %}>NVIDIA NIM (FLUX / SD)</option>
+                                <option value="pollinations" {% if settings.image_gen_provider == 'pollinations' %}selected{% endif %}>Pollinations.ai (SANA / Flux)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-[9px] font-bold text-zinc-500 uppercase mb-1">Модель Nano Banana</label>
+                            <select id="setting-nano-banana-model" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[11px] text-zinc-200">
+                                <option value="gemini-2.5-flash-image" {% if settings.nano_banana_model == 'gemini-2.5-flash-image' or not settings.nano_banana_model %}selected{% endif %}>Nano Banana (gemini-2.5-flash-image)</option>
+                                <option value="gemini-3.1-flash-image-preview" {% if settings.nano_banana_model == 'gemini-3.1-flash-image-preview' %}selected{% endif %}>Nano Banana 2 (3.1-flash-image-preview)</option>
+                                <option value="gemini-3-pro-image-preview" {% if settings.nano_banana_model == 'gemini-3-pro-image-preview' %}selected{% endif %}>Nano Banana Pro (3-pro-image-preview)</option>
+                                <option value="imagen-3.0-generate-002" {% if settings.nano_banana_model == 'imagen-3.0-generate-002' %}selected{% endif %}>Imagen 3 (imagen-3.0-generate-002)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <input type="password" id="setting-nano-banana-token" value="{{ settings.nano_banana_token or '' }}" placeholder="Токен Nano Banana (якщо порожньо — береться Gemini ключ)" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input type="text" id="setting-cf-account-id" value="{{ settings.cf_account_id or '' }}" placeholder="Cloudflare Account ID" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                        <input type="password" id="setting-cf-api-token" value="{{ settings.cf_api_token or '' }}" placeholder="Cloudflare API Token (FLUX.1 / FLUX.2 / SDXL)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input type="text" id="setting-cf-image-model" value="{{ settings.cf_image_model or '@cf/black-forest-labs/flux-1-schnell' }}" placeholder="Cloudflare model" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                        <input type="password" id="setting-nvidia-api-key" value="{{ settings.nvidia_api_key or '' }}" placeholder="NVIDIA NIM API Key (FLUX.1-schnell / SD)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input type="text" id="setting-nvidia-image-model" value="{{ settings.nvidia_image_model or 'black-forest-labs/flux.1-schnell' }}" placeholder="NVIDIA model" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                        <input type="password" id="setting-pollinations-api-key" value="{{ settings.pollinations_api_key or '' }}" placeholder="Pollinations.ai Token (необов'язково)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                    </div>
+                </div>
+
+                <!-- ОКРЕМІ AI ПРОФІЛІ: АДМІН / КЛІЄНТ / 404 / DESIGN STUDIO -->
+                <div class="space-y-2 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-[9px] font-black uppercase tracking-widest text-cyan-400"><i class="fas fa-users-gear mr-1"></i> Окремі AI-асистенти (Адмін / Клієнт / 404 / Design)</span>
+                        <label class="flex items-center gap-1.5 text-[10px] text-zinc-300 cursor-pointer">
+                            <input type="checkbox" id="setting-ai-404-enabled" class="rounded bg-zinc-950 border-zinc-700 text-cyan-500" {% if settings.ai_404_enabled != False %}checked{% endif %}> 404 AI
+                        </label>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input type="text" id="setting-ai-admin-model" value="{{ settings.ai_admin_model or '' }}" placeholder="Модель Адмін AI (порожньо = основна)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                        <input type="text" id="setting-ai-client-model" value="{{ settings.ai_client_model or '' }}" placeholder="Модель Клієнт AI (порожньо = основна)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                        <input type="text" id="setting-ai-404-model" value="{{ settings.ai_404_model or '' }}" placeholder="Модель 404 AI (порожньо = основна)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                        <input type="text" id="setting-ai-design-model" value="{{ settings.ai_design_model or '' }}" placeholder="Модель Design Studio AI" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                    </div>
+                    <textarea id="setting-ai-client-prompt" rows="2" placeholder="Додаткова інструкція для Клієнтського AI (необов'язково)" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200 resize-none">{{ settings.ai_client_prompt or '' }}</textarea>
+                    <textarea id="setting-ai-404-prompt" rows="2" placeholder="Додаткова інструкція для 404 AI (необов'язково)" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200 resize-none">{{ settings.ai_404_prompt or '' }}</textarea>
+                </div>
+
+                <!-- ЗАПАСНА БАЗА MONGODB -->
+                <div class="space-y-2 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
+                    <span class="text-[9px] font-black uppercase tracking-widest text-emerald-400 block"><i class="fas fa-database mr-1"></i> Запасна база MongoDB (Резерв)</span>
+                    <input type="password" id="setting-backup-mongo-uri" value="{{ settings.backup_mongo_uri or '' }}" placeholder="mongodb+srv://user:pass@cluster.../backup_db" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                    <div class="flex flex-wrap gap-2 items-center">
+                        <input type="text" id="setting-backup-mongo-db" value="{{ settings.backup_mongo_db or 'cafe_db_backup' }}" placeholder="Назва запасної БД" class="flex-1 bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
+                        <button type="button" onclick="testBackupMongo()" class="bg-zinc-800 hover:bg-zinc-700 text-emerald-300 px-3 py-2 rounded-lg text-[10px] font-bold">Тест</button>
+                        <button type="button" onclick="syncBackupMongo()" class="bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 px-3 py-2 rounded-lg text-[10px] font-bold">Синхронізувати</button>
+                    </div>
+                    <div id="backup-mongo-status" class="text-[9px] text-zinc-400">{% if settings.backup_mongo_last_sync %}Остання синхр.: {{ settings.backup_mongo_last_sync }} — {{ settings.backup_mongo_last_status }}{% else %}Ще не синхронізовано{% endif %}</div>
                 </div>
                 
                 <div class="border border-zinc-800 rounded-xl overflow-hidden bg-zinc-950/50">
@@ -4714,6 +6053,7 @@ ADMIN_HTML = """
                 <span id="gemini-chat-model-badge" class="text-[9px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 px-2 py-0.5 rounded-full truncate max-w-[160px]">{% if settings.ai_rotation_enabled %}Ротація{% else %}{{ settings.gemini_model or 'gemma-4-26b-a4b-it' }}{% endif %}</span>
             </div>
             <div class="flex gap-1.5">
+                <a href="/admin/design-studio" title="Design Studio (Прев'ю + AI + Плагіни)" class="text-pink-300 hover:text-white font-bold bg-pink-600/20 border border-pink-500/40 px-2 py-1 rounded-lg text-[10px] transition-colors flex items-center gap-1"><i class="fas fa-palette"></i></a>
                 <button onclick="clearMyAdminChat()" title="Очистити мій чат (останні 10 запитів)" class="text-zinc-500 hover:text-amber-400 font-bold bg-zinc-800 px-2 py-1 rounded-lg text-[10px] transition-colors"><i class="fas fa-trash-can"></i></button>
                 <button onclick="toggleMinimizeGemini()" class="text-zinc-500 hover:text-indigo-400 font-bold bg-zinc-800 px-2.5 py-1 rounded-lg text-xs transition-colors"><i class="fas fa-minus"></i></button>
                 <button onclick="closeGeminiChat()" class="text-zinc-500 hover:text-red-400 font-bold bg-zinc-800 px-2.5 py-1 rounded-lg text-xs transition-colors"><i class="fas fa-times"></i></button>
@@ -4723,11 +6063,12 @@ ADMIN_HTML = """
         <div id="gemini-chat-history" class="flex-1 overflow-y-auto p-4 space-y-4 hide-scroll bg-black/40">
             <div class="flex flex-col gap-1 items-start">
                 <div class="gemini-msg bg-zinc-900 border border-indigo-500/30 text-zinc-200 text-xs p-3 rounded-xl rounded-tl-none max-w-[85%] shadow-[0_0_10px_rgba(99,102,241,0.1)]">
-                    Привіт, <b>{{ admin_label }}</b>! Я твій SofterX AI-помічник. Пам'ятаю останні 10 твоїх запитів (окремо для твого пароля). Можу:<br>
-                    • Приховано передавати та перефразовувати замітки для клієнтського AI<br>
-                    • Виправляти помилки, ціни та описи прямо в меню<br>
-                    • Переходити на столики та відкривати чати гостей<br>
-                    • Аналізувати розмови конкретного клієнта або всіх одразу
+                    Привіт, <b>{{ admin_label }}</b>! Я твій SofterX AI-агент. Вмію:<br>
+                    • Масово додавати 20+ страв з авто-пошуком реальних фото<br>
+                    • Генерувати фото (Nano Banana / Cloudflare / NVIDIA / Pollinations)<br>
+                    • Створювати дизайн/банери/плагіни з окремим прев'ю (<a href="/admin/design-studio" class="text-pink-300 underline">Design Studio</a>)<br>
+                    • Ставити таймери (MongoDB), мигати темами та повертати минулу тему з localStorage<br>
+                    • Робити рекомендації на столики та бачити узагальнення чатів 404
                 </div>
             </div>
         </div>
@@ -4739,6 +6080,11 @@ ADMIN_HTML = """
         </div>
         
         <div class="p-3 bg-zinc-900 border-t border-zinc-800 flex flex-col gap-2 rounded-b-2xl" id="gemini-input-area">
+            <div id="gemini-attached-preview" class="hidden items-center gap-2 bg-zinc-950 border border-zinc-800 rounded-xl p-1.5">
+                <img id="gemini-attached-img" src="" class="h-10 w-10 object-cover rounded-lg">
+                <span class="text-[10px] text-zinc-400 flex-1 truncate">Фото прикріплено (AI побачить)</span>
+                <button type="button" onclick="clearAdminAiImage()" class="text-zinc-500 hover:text-red-400 px-2 text-xs"><i class="fas fa-times"></i></button>
+            </div>
             <div class="flex gap-1.5 flex-wrap">
                 <button onclick="sendQuickAnalysis()" class="flex-1 bg-indigo-600/20 text-indigo-400 border border-indigo-500/30 hover:bg-indigo-600/40 rounded-xl px-2.5 py-1.5 text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1 whitespace-nowrap">
                     <i class="fas fa-bolt text-amber-400"></i> Аналіз
@@ -4746,12 +6092,16 @@ ADMIN_HTML = """
                 <button onclick="sendQuickChatPrompt('Проаналізуй усі розмови гостей з клієнтським AI та скажи, що варто покращити у закладі та меню.')" class="flex-1 bg-emerald-600/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-600/30 rounded-xl px-2.5 py-1.5 text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1 whitespace-nowrap">
                     <i class="fas fa-comments"></i> Усі чати
                 </button>
-                <button onclick="sendQuickChatPrompt('Зроби так, щоб AI на всіх столах якомога більше хвалив клієнта та робив щирі компліменти у кожній відповіді!')" class="flex-1 bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/30 rounded-xl px-2.5 py-1.5 text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1 whitespace-nowrap">
-                    <i class="fas fa-heart"></i> Хвалити
-                </button>
+                <a href="/admin/design-studio" class="flex-1 bg-pink-500/15 text-pink-300 border border-pink-500/30 hover:bg-pink-500/30 rounded-xl px-2.5 py-1.5 text-[9px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1 whitespace-nowrap">
+                    <i class="fas fa-wand-magic-sparkles"></i> Дизайн
+                </a>
             </div>
-            <div class="flex gap-2">
-                <input type="text" id="gemini-chat-input" placeholder="Команда для агента (меню, стіл, побажання, аналіз)..." class="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500" onkeypress="if(event.key === 'Enter') sendGeminiMessage()">
+            <div class="flex gap-2 items-center">
+                <label title="Прикріпити фото для AI" class="bg-zinc-950 border border-zinc-800 hover:border-indigo-500 text-zinc-400 hover:text-indigo-300 rounded-xl px-3 py-2 text-xs cursor-pointer transition-colors">
+                    <i class="fas fa-image"></i>
+                    <input type="file" id="gemini-image-input" accept="image/*" class="hidden" onchange="onAdminAiImageSelected(this)">
+                </label>
+                <input type="text" id="gemini-chat-input" placeholder="Команда (20 страв, дизайн, таймер, тема)..." class="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500" onkeypress="if(event.key === 'Enter') sendGeminiMessage()">
                 <button onclick="sendGeminiMessage()" class="bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl px-4 py-2 text-xs font-bold transition-colors">
                     <i class="fas fa-paper-plane"></i>
                 </button>
@@ -5897,6 +7247,9 @@ ADMIN_HTML = """
                 ? rotModelsEl.value.split(',').map(s => s.trim()).filter(Boolean)
                 : ['gemini-3.5-flash-lite', 'gemma-4-26b-a4b-it'];
 
+            const _val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+            const _chk = (id, def = false) => { const el = document.getElementById(id); return el ? !!el.checked : def; };
+
             const payload = {
                 cafe_name: cafeName,
                 gemini_enabled: enabled,
@@ -5912,13 +7265,38 @@ ADMIN_HTML = """
                 gemini_access_archive: document.getElementById('gemini-acc-archive').checked,
                 order_skip_accept: document.getElementById('setting-order-skip-accept').checked,
                 order_skip_payment: document.getElementById('setting-order-skip-payment').checked,
-                ai_perm_menu_edit: document.getElementById('ai-perm-menu_edit').checked,
-                ai_perm_menu_availability: document.getElementById('ai-perm-menu_availability').checked,
-                ai_perm_menu_add: document.getElementById('ai-perm-menu_add').checked,
-                ai_perm_menu_delete: document.getElementById('ai-perm-menu_delete').checked,
-                ai_perm_order_status: document.getElementById('ai-perm-order_status').checked,
-                ai_perm_directives: document.getElementById('ai-perm-directives').checked,
-                ai_perm_cafe_name: document.getElementById('ai-perm-cafe_name').checked,
+                ai_perm_menu_edit: _chk('ai-perm-menu_edit', true),
+                ai_perm_menu_availability: _chk('ai-perm-menu_availability', true),
+                ai_perm_menu_add: _chk('ai-perm-menu_add', true),
+                ai_perm_menu_delete: _chk('ai-perm-menu_delete', false),
+                ai_perm_order_status: _chk('ai-perm-order_status', true),
+                ai_perm_directives: _chk('ai-perm-directives', true),
+                ai_perm_cafe_name: _chk('ai-perm-cafe_name', true),
+                ai_perm_image_search: _chk('ai-perm-image_search', true),
+                ai_perm_image_gen: _chk('ai-perm-image_gen', false),
+                ai_perm_design_studio: _chk('ai-perm-design_studio', true),
+                ai_perm_timers: _chk('ai-perm-timers', true),
+                ai_perm_theme_control: _chk('ai-perm-theme_control', true),
+                ai_perm_recommendations: _chk('ai-perm-recommendations', true),
+                image_gen_enabled: _chk('setting-image-gen-enabled', false),
+                image_gen_provider: _val('setting-image-gen-provider') || 'nano_banana',
+                nano_banana_model: _val('setting-nano-banana-model') || 'gemini-2.5-flash-image',
+                nano_banana_token: _val('setting-nano-banana-token'),
+                cf_account_id: _val('setting-cf-account-id'),
+                cf_api_token: _val('setting-cf-api-token'),
+                cf_image_model: _val('setting-cf-image-model') || '@cf/black-forest-labs/flux-1-schnell',
+                nvidia_api_key: _val('setting-nvidia-api-key'),
+                nvidia_image_model: _val('setting-nvidia-image-model') || 'black-forest-labs/flux.1-schnell',
+                pollinations_api_key: _val('setting-pollinations-api-key'),
+                ai_404_enabled: _chk('setting-ai-404-enabled', true),
+                ai_admin_model: _val('setting-ai-admin-model'),
+                ai_client_model: _val('setting-ai-client-model'),
+                ai_404_model: _val('setting-ai-404-model'),
+                ai_design_model: _val('setting-ai-design-model'),
+                ai_client_prompt: _val('setting-ai-client-prompt'),
+                ai_404_prompt: _val('setting-ai-404-prompt'),
+                backup_mongo_uri: _val('setting-backup-mongo-uri'),
+                backup_mongo_db: _val('setting-backup-mongo-db') || 'cafe_db_backup',
             };
 
             try {
@@ -6584,19 +7962,91 @@ ADMIN_HTML = """
             });
         }
 
-        function sendGeminiMessage() {
-            const inputField = document.getElementById('gemini-chat-input'); const msg = inputField.value.trim(); if(!msg) return;
-            addChatMessage(msg, 'user'); inputField.value = '';
-            document.getElementById('gemini-loading').classList.remove('hidden');
-            const history = document.getElementById('gemini-chat-history'); history.scrollTop = history.scrollHeight;
-            socket.emit('chat_gemini', { message: msg });
+        let adminAttachedImageDataUrl = null;
+        function onAdminAiImageSelected(input) {
+            const file = input && input.files && input.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                adminAttachedImageDataUrl = e.target.result;
+                const prev = document.getElementById('gemini-attached-preview');
+                const img = document.getElementById('gemini-attached-img');
+                if (img) img.src = adminAttachedImageDataUrl;
+                if (prev) { prev.classList.remove('hidden'); prev.classList.add('flex'); }
+            };
+            reader.readAsDataURL(file);
+        }
+        function clearAdminAiImage() {
+            adminAttachedImageDataUrl = null;
+            const prev = document.getElementById('gemini-attached-preview');
+            const inp = document.getElementById('gemini-image-input');
+            if (prev) { prev.classList.add('hidden'); prev.classList.remove('flex'); }
+            if (inp) inp.value = '';
         }
 
-        function addChatMessage(text, sender, metaText = '') {
+        async function testBackupMongo() {
+            const statusEl = document.getElementById('backup-mongo-status');
+            if (statusEl) statusEl.textContent = 'Перевірка з\'єднання...';
+            try {
+                const resp = await fetch('/api/admin/backup_mongo/test', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
+                    body: JSON.stringify({
+                        uri: (document.getElementById('setting-backup-mongo-uri') || {}).value || '',
+                        db_name: (document.getElementById('setting-backup-mongo-db') || {}).value || 'cafe_db_backup',
+                    })
+                });
+                const res = await resp.json();
+                if (statusEl) statusEl.textContent = res.ok ? ('✓ ' + res.message) : ('✕ ' + res.error);
+            } catch (e) {
+                if (statusEl) statusEl.textContent = '✕ ' + e.message;
+            }
+        }
+        async function syncBackupMongo() {
+            const statusEl = document.getElementById('backup-mongo-status');
+            if (statusEl) statusEl.textContent = 'Синхронізація...';
+            try {
+                const resp = await fetch('/api/admin/backup_mongo/sync', { method: 'POST', credentials: 'same-origin' });
+                const res = await resp.json();
+                if (statusEl) statusEl.textContent = res.ok ? (`✓ ${res.time} — ${res.status}`) : ('✕ ' + res.error);
+            } catch (e) {
+                if (statusEl) statusEl.textContent = '✕ ' + e.message;
+            }
+        }
+
+        function sendGeminiMessage() {
+            const inputField = document.getElementById('gemini-chat-input');
+            const msg = inputField.value.trim();
+            if (!msg && !adminAttachedImageDataUrl) return;
+            const imgToSend = adminAttachedImageDataUrl;
+            const userImgs = imgToSend ? [{ url: imgToSend, caption: 'Прикріплене фото' }] : [];
+            addChatMessage(msg || 'Проаналізуй це фото', 'user', '', userImgs, []);
+            inputField.value = '';
+            clearAdminAiImage();
+            document.getElementById('gemini-loading').classList.remove('hidden');
+            const history = document.getElementById('gemini-chat-history'); history.scrollTop = history.scrollHeight;
+            socket.emit('chat_gemini', { message: msg || 'Проаналізуй це фото', image: imgToSend });
+        }
+
+        function addChatMessage(text, sender, metaText = '', images = [], designButtons = []) {
             const history = document.getElementById('gemini-chat-history'); const isUser = sender === 'user';
-            const parsedText = isUser ? escapeHtml(text) : marked.parse(text);
+            const cleanedText = isUser ? text : String(text || '').replace(/`?\[\s*[A-Z][A-Z0-9_]{3,}\s*:[\s\S]*?\]`?/g, '').trim();
+            const parsedText = isUser ? escapeHtml(cleanedText) : marked.parse(cleanedText || '');
+            let mediaHtml = '';
+            if (Array.isArray(images) && images.length > 0) {
+                mediaHtml = `<div class="grid grid-cols-2 gap-1.5 mt-2">` + images.map(im => {
+                    const u = (im && im.url) ? String(im.url) : String(im || '');
+                    const cap = (im && im.caption) ? String(im.caption) : '';
+                    return `<a href="${escapeHtml(u)}" target="_blank" class="block rounded-lg overflow-hidden border border-zinc-800 bg-zinc-950"><img src="${escapeHtml(u)}" alt="${escapeHtml(cap)}" class="w-full h-24 object-cover" loading="lazy">${cap ? `<div class="text-[8px] text-zinc-400 px-1.5 py-0.5 truncate">${escapeHtml(cap)}</div>` : ''}</a>`;
+                }).join('') + `</div>`;
+            }
+            let btnsHtml = '';
+            if (Array.isArray(designButtons) && designButtons.length > 0) {
+                btnsHtml = `<div class="flex flex-col gap-1.5 mt-2">` + designButtons.map(b =>
+                    `<a href="${escapeHtml(b.url)}" class="flex items-center justify-center gap-1.5 bg-pink-600 hover:bg-pink-500 text-white text-[10px] font-black px-3 py-2 rounded-xl transition-all"><i class="fas fa-eye"></i> Відкрити прев'ю: ${escapeHtml(b.title || 'Design Studio')}</a>`
+                ).join('') + `</div>`;
+            }
             const metaHtml = metaText ? `<span class="text-[9px] text-zinc-500 px-1">${escapeHtml(metaText)}</span>` : '';
-            const msgHtml = `<div class="flex flex-col gap-1 ${isUser ? 'items-end' : 'items-start'}"><div class="gemini-msg ${isUser ? 'bg-indigo-600 text-white rounded-tr-none' : 'bg-zinc-900 border border-indigo-500/30 text-zinc-200 rounded-tl-none shadow-[0_0_10px_rgba(99,102,241,0.1)]'} text-xs p-3 rounded-xl max-w-[85%]">${parsedText}</div>${metaHtml}</div>`;
+            const msgHtml = `<div class="flex flex-col gap-1 ${isUser ? 'items-end' : 'items-start'}"><div class="gemini-msg ${isUser ? 'bg-indigo-600 text-white rounded-tr-none' : 'bg-zinc-900 border border-indigo-500/30 text-zinc-200 rounded-tl-none shadow-[0_0_10px_rgba(99,102,241,0.1)]'} text-xs p-3 rounded-xl max-w-[92%]">${parsedText}${mediaHtml}${btnsHtml}</div>${metaHtml}</div>`;
             history.innerHTML += msgHtml; history.scrollTop = history.scrollHeight;
         }
 
@@ -6623,7 +8073,7 @@ ADMIN_HTML = """
                 const badge = document.getElementById('gemini-chat-model-badge');
                 if (badge) badge.textContent = data.rotation_enabled ? `Ротація: ${data.model}` : data.model;
             }
-            addChatMessage(msg.trim(), 'bot', metaText);
+            addChatMessage(msg.trim(), 'bot', metaText, data.images || [], data.design_buttons || []);
         });
 
         socket.on('gemini_chat_error', (data) => {
@@ -6791,8 +8241,247 @@ ERROR_404_HTML = """
 </html>
 """
 
+DESIGN_STUDIO_HTML = """
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Design Studio — {{ cafe_name }}</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.2/socket.io.min.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        body { background: #09090b; color: #f4f4f5; font-family: system-ui, sans-serif; }
+        .hide-scroll::-webkit-scrollbar { display: none; }
+        textarea.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    </style>
+</head>
+<body class="h-screen flex flex-col overflow-hidden">
+    <header class="bg-zinc-950 border-b border-zinc-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-3">
+            <a href="/admin" class="bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 px-3 py-1.5 rounded-xl text-xs font-bold"><i class="fas fa-arrow-left mr-1"></i> Адмінка</a>
+            <div>
+                <div class="text-xs font-black uppercase tracking-widest text-pink-400"><i class="fas fa-wand-magic-sparkles mr-1"></i> Design Studio &amp; Плагіни</div>
+                <div class="text-[10px] text-zinc-500">{{ cafe_name }} • AI: {{ model_name }}</div>
+            </div>
+        </div>
+        <div class="flex items-center gap-2 flex-wrap">
+            <div class="bg-zinc-900 border border-zinc-800 rounded-xl p-0.5 flex">
+                <button onclick="setPreviewMode('desktop')" id="btn-mode-desktop" class="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-indigo-600 text-white"><i class="fas fa-desktop"></i></button>
+                <button onclick="setPreviewMode('mobile')" id="btn-mode-mobile" class="px-2.5 py-1 rounded-lg text-[10px] font-bold text-zinc-400"><i class="fas fa-mobile-screen"></i></button>
+            </div>
+            <button onclick="saveAndPreview()" class="bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-300 px-3.5 py-1.5 rounded-xl text-xs font-black transition-all">
+                <i class="fas fa-flask mr-1"></i> Тестувати
+            </button>
+            <button onclick="applyGlobally()" class="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-1.5 rounded-xl text-xs font-black shadow-lg transition-all">
+                <i class="fas fa-check-double mr-1"></i> Застосувати всюди
+            </button>
+        </div>
+    </header>
+
+    <div class="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
+        <!-- ЛІВА ЧАСТИНА: ПРЕВ'Ю + ПЛАГІНИ -->
+        <div class="flex-1 flex flex-col min-w-0 bg-zinc-950 p-3 gap-3 overflow-hidden">
+            <div class="flex-1 flex items-center justify-center bg-zinc-900/50 border border-zinc-800 rounded-2xl overflow-hidden relative">
+                <iframe id="preview-frame" src="/{% if active_draft_id %}?preview_design={{ active_draft_id }}{% endif %}" class="w-full h-full bg-zinc-950 transition-all duration-300 border-0"></iframe>
+            </div>
+
+            <div class="bg-zinc-900 border border-zinc-800 rounded-2xl p-3 max-h-40 overflow-y-auto hide-scroll shrink-0">
+                <div class="flex items-center justify-between mb-2">
+                    <span class="text-[10px] font-black uppercase tracking-widest text-indigo-400"><i class="fas fa-plug mr-1"></i> Активні плагіни / глобальні дизайни</span>
+                    <button onclick="newDraft()" class="text-[10px] bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-2.5 py-1 rounded-lg font-bold">+ Нова чернетка</button>
+                </div>
+                <div id="plugins-list" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {% for p in plugins %}
+                    <div class="bg-zinc-950 border border-zinc-800 rounded-xl p-2 flex items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <div class="text-[11px] font-bold text-zinc-200 truncate">{{ p.name }}</div>
+                            <div class="text-[9px] text-zinc-500 truncate">{{ p.applied_at or '' }}</div>
+                        </div>
+                        <div class="flex items-center gap-1 shrink-0">
+                            <button onclick="togglePlugin('{{ p._id }}', {{ 'false' if p.enabled else 'true' }})" class="px-2 py-1 rounded-lg text-[9px] font-bold {{ 'bg-emerald-600/20 text-emerald-300' if p.enabled else 'bg-zinc-800 text-zinc-500' }}">{{ 'ON' if p.enabled else 'OFF' }}</button>
+                            <button onclick="deletePlugin('{{ p._id }}')" class="px-2 py-1 rounded-lg text-[9px] font-bold bg-red-600/15 text-red-400 hover:bg-red-600/30"><i class="fas fa-trash"></i></button>
+                        </div>
+                    </div>
+                    {% else %}
+                    <div class="text-[10px] text-zinc-500 col-span-full">Ще немає застосованих плагінів. Створіть дизайн з AI справа і натисніть «Застосувати всюди»!</div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+
+        <!-- ПРАВА ЧАСТИНА: AI АСИСТЕНТ + РЕДАКТОР КОДУ -->
+        <div class="w-full lg:w-[420px] shrink-0 bg-zinc-950 border-t lg:border-t-0 lg:border-l border-zinc-800 flex flex-col min-h-0">
+            <div class="flex border-b border-zinc-800 bg-zinc-900 shrink-0">
+                <button onclick="switchSideTab('chat')" id="tab-chat" class="flex-1 py-2.5 text-[11px] font-black uppercase text-pink-400 border-b-2 border-pink-500"><i class="fas fa-robot mr-1"></i> AI Дизайнер</button>
+                <button onclick="switchSideTab('code')" id="tab-code" class="flex-1 py-2.5 text-[11px] font-black uppercase text-zinc-500 border-b-2 border-transparent"><i class="fas fa-code mr-1"></i> HTML / CSS / JS</button>
+            </div>
+
+            <!-- Вкладка AI чату -->
+            <div id="panel-chat" class="flex-1 flex flex-col min-h-0 p-3 gap-2">
+                <div class="flex gap-1.5 items-center">
+                    <select id="draft-select" onchange="loadSelectedDraft()" class="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-2.5 py-1.5 text-[11px] text-zinc-200">
+                        <option value="">— Нова чернетка —</option>
+                        {% for d in drafts %}
+                        <option value="{{ d._id }}" {% if d._id == active_draft_id %}selected{% endif %}>{{ d.title }} ({{ d.status }})</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div id="design-chat-history" class="flex-1 overflow-y-auto space-y-3 hide-scroll bg-black/40 border border-zinc-800 rounded-xl p-3">
+                    <div class="bg-zinc-900 border border-pink-500/30 text-zinc-200 text-xs p-3 rounded-xl">
+                        Опишіть, що потрібно змінити глобально на сайті (наприклад: <i>«Додай яскравий банер зверху з акцією -20% на каву і неоновим підсвічуванням карток»</i>). Я зберу чернетку, ви натиснете <b>Тестувати</b> або <b>Застосувати всюди</b>!
+                    </div>
+                </div>
+                <div id="design-loading" class="hidden text-[10px] text-pink-300 font-bold px-2">AI проектує дизайн...</div>
+                <div class="flex gap-2">
+                    <input id="design-chat-input" type="text" placeholder="Опишіть правки до дизайну..." class="flex-1 bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-pink-500" onkeypress="if(event.key==='Enter') sendDesignAi()">
+                    <button onclick="sendDesignAi()" class="bg-pink-600 hover:bg-pink-500 text-white px-4 py-2 rounded-xl text-xs font-bold"><i class="fas fa-paper-plane"></i></button>
+                </div>
+            </div>
+
+            <!-- Вкладка редактора HTML / CSS / JS -->
+            <div id="panel-code" class="hidden flex-1 flex-col min-h-0 p-3 gap-2 overflow-y-auto hide-scroll">
+                <input id="draft-title" type="text" value="{{ active_draft.title if active_draft else 'Новий дизайн' }}" placeholder="Назва дизайну / плагіна" class="bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs font-bold text-zinc-200">
+                <label class="text-[9px] font-bold text-zinc-500 uppercase">HTML зверху (банер / секція)</label>
+                <textarea id="draft-html-top" rows="4" class="code bg-zinc-900 border border-zinc-800 rounded-xl p-2 text-[10px] text-emerald-300">{{ active_draft.html_top if active_draft else '' }}</textarea>
+                <label class="text-[9px] font-bold text-zinc-500 uppercase">CSS (глобальні стилі)</label>
+                <textarea id="draft-css" rows="5" class="code bg-zinc-900 border border-zinc-800 rounded-xl p-2 text-[10px] text-cyan-300">{{ active_draft.custom_css if active_draft else '' }}</textarea>
+                <label class="text-[9px] font-bold text-zinc-500 uppercase">HTML знизу</label>
+                <textarea id="draft-html-bottom" rows="3" class="code bg-zinc-900 border border-zinc-800 rounded-xl p-2 text-[10px] text-emerald-300">{{ active_draft.html_bottom if active_draft else '' }}</textarea>
+                <label class="text-[9px] font-bold text-zinc-500 uppercase">JS плагін</label>
+                <textarea id="draft-js" rows="3" class="code bg-zinc-900 border border-zinc-800 rounded-xl p-2 text-[10px] text-amber-300">{{ active_draft.custom_js if active_draft else '' }}</textarea>
+            </div>
+        </div>
+    </div>
+
+    <div id="ds-toast" class="fixed bottom-4 right-4 hidden bg-zinc-900 border border-emerald-500/50 text-emerald-300 text-xs font-bold px-4 py-2.5 rounded-xl shadow-2xl z-50"></div>
+
+    <script>
+        const socket = io();
+        let currentDraftId = {{ active_draft_id | tojson }};
+        const draftsData = {{ drafts | tojson }};
+
+        function toast(msg, isErr = false) {
+            const el = document.getElementById('ds-toast');
+            el.textContent = msg;
+            el.className = `fixed bottom-4 right-4 text-xs font-bold px-4 py-2.5 rounded-xl shadow-2xl z-50 border ${isErr ? 'bg-red-950 border-red-500/60 text-red-300' : 'bg-zinc-900 border-emerald-500/50 text-emerald-300'}`;
+            setTimeout(() => el.classList.add('hidden'), 3200);
+        }
+        function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+        function getDraftPayload() {
+            return {
+                _id: currentDraftId || '',
+                title: document.getElementById('draft-title').value || 'Новий дизайн',
+                html_top: document.getElementById('draft-html-top').value || '',
+                html_bottom: document.getElementById('draft-html-bottom').value || '',
+                custom_css: document.getElementById('draft-css').value || '',
+                custom_js: document.getElementById('draft-js').value || '',
+            };
+        }
+        function applyDraftToInputs(d) {
+            if (!d) return;
+            currentDraftId = d._id || currentDraftId;
+            document.getElementById('draft-title').value = d.title || 'Новий дизайн';
+            document.getElementById('draft-html-top').value = d.html_top || '';
+            document.getElementById('draft-html-bottom').value = d.html_bottom || '';
+            document.getElementById('draft-css').value = d.custom_css || '';
+            document.getElementById('draft-js').value = d.custom_js || '';
+        }
+        function switchSideTab(tab) {
+            const isChat = tab === 'chat';
+            document.getElementById('panel-chat').classList.toggle('hidden', !isChat);
+            document.getElementById('panel-chat').classList.toggle('flex', isChat);
+            document.getElementById('panel-code').classList.toggle('hidden', isChat);
+            document.getElementById('panel-code').classList.toggle('flex', !isChat);
+            document.getElementById('tab-chat').className = `flex-1 py-2.5 text-[11px] font-black uppercase border-b-2 ${isChat ? 'text-pink-400 border-pink-500' : 'text-zinc-500 border-transparent'}`;
+            document.getElementById('tab-code').className = `flex-1 py-2.5 text-[11px] font-black uppercase border-b-2 ${!isChat ? 'text-cyan-400 border-cyan-500' : 'text-zinc-500 border-transparent'}`;
+        }
+        function setPreviewMode(mode) {
+            const f = document.getElementById('preview-frame');
+            f.style.width = mode === 'mobile' ? '390px' : '100%';
+            document.getElementById('btn-mode-desktop').className = `px-2.5 py-1 rounded-lg text-[10px] font-bold ${mode==='desktop'?'bg-indigo-600 text-white':'text-zinc-400'}`;
+            document.getElementById('btn-mode-mobile').className = `px-2.5 py-1 rounded-lg text-[10px] font-bold ${mode==='mobile'?'bg-indigo-600 text-white':'text-zinc-400'}`;
+        }
+        function loadSelectedDraft() {
+            const id = document.getElementById('draft-select').value;
+            if (!id) return newDraft();
+            window.location.href = '/admin/design-studio?draft=' + encodeURIComponent(id);
+        }
+        function newDraft() {
+            currentDraftId = '';
+            applyDraftToInputs({title:'Новий дизайн', html_top:'', html_bottom:'', custom_css:'', custom_js:''});
+            document.getElementById('preview-frame').src = '/';
+        }
+        async function saveAndPreview() {
+            const resp = await fetch('/api/admin/design_studio/drafts', {
+                method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(getDraftPayload())
+            });
+            const res = await resp.json();
+            if (!res.ok) return toast(res.error || 'Помилка збереження', true);
+            currentDraftId = res.id;
+            document.getElementById('preview-frame').src = '/?preview_design=' + encodeURIComponent(res.id) + '&t=' + Date.now();
+            toast('Прев\'ю оновлено!');
+        }
+        async function applyGlobally() {
+            const p = getDraftPayload();
+            const resp = await fetch('/api/admin/design_studio/apply', {
+                method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ...p, draft_id: currentDraftId })
+            });
+            const res = await resp.json();
+            if (!res.ok) return toast(res.error || 'Помилка', true);
+            toast('✓ Дизайн застосовано глобально для всіх!');
+            setTimeout(() => location.reload(), 900);
+        }
+        async function togglePlugin(id, enabled) {
+            await fetch('/api/admin/design_studio/toggle_plugin', {
+                method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ id, enabled })
+            });
+            location.reload();
+        }
+        async function deletePlugin(id) {
+            if (!confirm('Видалити цей плагін?')) return;
+            await fetch('/api/admin/design_studio/delete_plugin', {
+                method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ id })
+            });
+            location.reload();
+        }
+        function addMsg(txt, who) {
+            const h = document.getElementById('design-chat-history');
+            const isU = who === 'user';
+            h.innerHTML += `<div class="flex ${isU?'justify-end':'justify-start'}"><div class="text-xs p-2.5 rounded-xl max-w-[90%] ${isU?'bg-pink-600 text-white':'bg-zinc-900 border border-pink-500/30 text-zinc-200'}">${esc(txt)}</div></div>`;
+            h.scrollTop = h.scrollHeight;
+        }
+        function sendDesignAi() {
+            const inp = document.getElementById('design-chat-input');
+            const msg = inp.value.trim();
+            if (!msg) return;
+            addMsg(msg, 'user');
+            inp.value = '';
+            document.getElementById('design-loading').classList.remove('hidden');
+            socket.emit('chat_design_studio_ai', { message: msg, draft: getDraftPayload() });
+        }
+        socket.on('design_studio_ai_reply', (data) => {
+            document.getElementById('design-loading').classList.add('hidden');
+            addMsg(data.msg || 'Готово!', 'bot');
+            if (data.draft) {
+                applyDraftToInputs(data.draft);
+                document.getElementById('preview-frame').src = '/?preview_design=' + encodeURIComponent(data.draft._id) + '&t=' + Date.now();
+                toast('Чернетку оновлено AI — дивіться прев\'ю!');
+            }
+        });
+        socket.on('design_studio_ai_error', (data) => {
+            document.getElementById('design-loading').classList.add('hidden');
+            addMsg('Помилка: ' + (data.msg || ''), 'bot');
+        });
+    </script>
+</body>
+</html>
+"""
+
 # ==============================================================================
 # 6. ТОЧКА ВХОДУ ДЛЯ ЗАПУСКУ СЕРВЕРА
 # ==============================================================================
 if __name__ == '__main__':
+    start_ai_scheduler()
     socketio.run(app, host='0.0.0.0', port=10000, debug=True)
