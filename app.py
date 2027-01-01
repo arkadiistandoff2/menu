@@ -1259,10 +1259,16 @@ def api_admin_save_ui_config():
 
 def _persist_admin_settings(data):
     cur = get_system_settings()
-    cafe_name = (data.get("cafe_name") if data.get("cafe_name") is not None else cur.get("cafe_name") or DEFAULT_CAFE_NAME)
-    cafe_name = str(cafe_name).strip() or DEFAULT_CAFE_NAME
-    raw_model = (data.get("gemini_model") if data.get("gemini_model") is not None else cur.get("gemini_model") or DEFAULT_AI_MODEL)
-    raw_model = str(raw_model).strip() or DEFAULT_AI_MODEL
+    data = data or {}
+    if data.get("cafe_name") is not None:
+        cafe_name = str(data.get("cafe_name")).strip() or cur.get("cafe_name") or DEFAULT_CAFE_NAME
+    else:
+        cafe_name = cur.get("cafe_name") or DEFAULT_CAFE_NAME
+
+    if data.get("gemini_model") is not None:
+        raw_model = str(data.get("gemini_model")).strip() or DEFAULT_AI_MODEL
+    else:
+        raw_model = cur.get("gemini_model") or DEFAULT_AI_MODEL
     model_name, _ = resolve_model_name(raw_model)
     fallback_enabled = bool(data.get("gemini_model_fallback", cur.get("gemini_model_fallback", True)))
     rotation_enabled = bool(data.get("ai_rotation_enabled", cur.get("ai_rotation_enabled", False)))
@@ -1338,6 +1344,7 @@ def _persist_admin_settings(data):
         'ai_rotation_models': rot_models,
         'order_skip_accept': new_settings['order_skip_accept'],
         'order_skip_payment': new_settings['order_skip_payment'],
+        **{pk: new_settings[pk] for pk in DEFAULT_AI_PERMISSIONS},
     }
 
 @app.route('/admin')
@@ -2452,7 +2459,7 @@ def handle_chat_gemini(data):
     perm_menu_delete = bool(settings.get('ai_perm_menu_delete', False))
     perm_order_status = bool(settings.get('ai_perm_order_status', True))
     perm_directives = bool(settings.get('ai_perm_directives', True))
-    perm_cafe_name = bool(settings.get('ai_perm_cafe_name', False))
+    perm_cafe_name = bool(settings.get('ai_perm_cafe_name', True))
 
     perms_desc = (
         f"ПОТОЧНІ ПРАВА AI (встановлено власником в адмінці):\n"
@@ -2703,7 +2710,12 @@ def handle_chat_gemini(data):
                 db.settings.update_one({"_id": "system"}, {"$set": {"cafe_name": new_cname}}, upsert=True)
                 pub_cfg = get_public_cafe_config()
                 socketio.emit('cafe_config_sync', pub_cfg)
-                socketio.emit('settings_updated', {"cafe_name": new_cname, "gemini_enabled": settings.get("gemini_enabled", False), "gemini_model": meta['model_used']}, room='admins')
+                socketio.emit('settings_updated', {
+                    "cafe_name": new_cname,
+                    "gemini_enabled": settings.get("gemini_enabled", False),
+                    "gemini_model": settings.get("gemini_model", DEFAULT_AI_MODEL),
+                    "ai_rotation_enabled": bool(settings.get("ai_rotation_enabled", False)),
+                }, room='admins')
                 action_summaries.append(f"Назву закладу змінено на «{new_cname}»")
 
         # 5. Перехід на столик у вкладці "Столики"
@@ -5784,6 +5796,29 @@ ADMIN_HTML = """
             showAiStatus('ok', `<i class="fas fa-check-circle mr-1"></i> Завантажено <strong>${(data.models || []).length}</strong> активних моделей із вашого API-ключа! Не забудьте натиснути «Зберегти конфігурацію».`);
         });
 
+        let _instantToastTimer = null;
+        function showInstantToast(msg = 'Збережено миттєво ✓', isError = false) {
+            let toast = document.getElementById('instant-save-toast');
+            if (!toast) {
+                toast = document.createElement('div');
+                toast.id = 'instant-save-toast';
+                toast.className = 'fixed bottom-4 right-4 z-[300] px-3.5 py-2 rounded-xl text-xs font-black shadow-2xl border transition-all duration-200 pointer-events-none flex items-center gap-2';
+                document.body.appendChild(toast);
+            }
+            toast.className = 'fixed bottom-4 right-4 z-[300] px-3.5 py-2 rounded-xl text-xs font-black shadow-2xl border transition-all duration-200 pointer-events-none flex items-center gap-2 ' +
+                (isError
+                    ? 'bg-red-950/95 border-red-500/60 text-red-200'
+                    : 'bg-emerald-950/95 border-emerald-500/60 text-emerald-200');
+            toast.innerHTML = `<i class="fas ${isError ? 'fa-circle-exclamation' : 'fa-bolt'}"></i><span>${escapeHtml(msg)}</span>`;
+            toast.style.opacity = '1';
+            toast.style.transform = 'translateY(0)';
+            if (_instantToastTimer) clearTimeout(_instantToastTimer);
+            _instantToastTimer = setTimeout(() => {
+                toast.style.opacity = '0';
+                toast.style.transform = 'translateY(8px)';
+            }, 1900);
+        }
+
         socket.on('settings_updated', (data) => {
             if (!data) return;
             if (typeof rawSettings !== 'undefined') {
@@ -5795,13 +5830,61 @@ ADMIN_HTML = """
                 document.title = `Панель Керування — ${data.cafe_name}`;
                 const inp = document.getElementById('setting-cafe-name');
                 if (inp && document.activeElement !== inp) inp.value = data.cafe_name;
+                const mir = document.getElementById('ui-cafe-name-mirror');
+                if (mir && document.activeElement !== mir) mir.value = data.cafe_name;
+            }
+            const boolMap = {
+                'gemini_enabled': 'setting-gemini-enabled',
+                'gemini_autoreply': 'setting-gemini-autoreply',
+                'gemini_model_fallback': 'setting-gemini-fallback',
+                'ai_rotation_enabled': 'setting-ai-rotation-enabled',
+                'gemini_access_menu': 'gemini-acc-menu',
+                'gemini_access_orders': 'gemini-acc-orders',
+                'gemini_access_reviews': 'gemini-acc-reviews',
+                'gemini_access_archive': 'gemini-acc-archive',
+                'order_skip_accept': 'setting-order-skip-accept',
+                'order_skip_payment': 'setting-order-skip-payment',
+                'ai_perm_menu_edit': 'ai-perm-menu_edit',
+                'ai_perm_menu_availability': 'ai-perm-menu_availability',
+                'ai_perm_menu_add': 'ai-perm-menu_add',
+                'ai_perm_menu_delete': 'ai-perm-menu_delete',
+                'ai_perm_order_status': 'ai-perm-order_status',
+                'ai_perm_directives': 'ai-perm-directives',
+                'ai_perm_cafe_name': 'ai-perm-cafe_name',
+            };
+            Object.entries(boolMap).forEach(([k, id]) => {
+                if (data[k] !== undefined) {
+                    const el = document.getElementById(id);
+                    if (el) el.checked = !!data[k];
+                }
+            });
+            if (Array.isArray(data.ai_rotation_models)) {
+                const rotEl = document.getElementById('setting-ai-rotation-models');
+                if (rotEl && document.activeElement !== rotEl) rotEl.value = data.ai_rotation_models.join(', ');
+            }
+            if (data.gemini_model) {
+                const sel = document.getElementById('setting-gemini-model');
+                if (sel && document.activeElement !== sel) {
+                    if (!Array.from(sel.options).some(opt => opt.value === data.gemini_model)) {
+                        const opt = document.createElement('option');
+                        opt.value = data.gemini_model;
+                        opt.textContent = data.gemini_model;
+                        sel.insertBefore(opt, sel.firstChild);
+                    }
+                    sel.value = data.gemini_model;
+                }
             }
             if (data.ui_config) populateUiConfigForm();
-            updateAiUiLabels(!!data.gemini_enabled, data.gemini_model);
+            else renderBuilderPreview();
+            updateAiUiLabels(
+                data.gemini_enabled !== undefined ? !!data.gemini_enabled : !!(rawSettings && rawSettings.gemini_enabled),
+                data.gemini_model || (rawSettings && rawSettings.gemini_model),
+                data.ai_rotation_enabled !== undefined ? !!data.ai_rotation_enabled : null
+            );
             if (globalOrders.length > 0) renderOrders(globalOrders);
         });
 
-        async function saveSystemSettings() {
+        async function saveSystemSettings(silent = false, customMsg = 'Налаштування збережено ✓') {
             const cafeNameEl = document.getElementById('setting-cafe-name');
             const cafeName = cafeNameEl ? (cafeNameEl.value.trim() || 'Nexus Cafe') : 'Nexus Cafe';
             const enabled = document.getElementById('setting-gemini-enabled').checked;
@@ -5847,24 +5930,31 @@ ADMIN_HTML = """
                 });
                 const res = await resp.json();
                 if (!resp.ok || !res.ok) {
-                    showAlert(`Помилка збереження: ${(res && res.error) || resp.statusText}`, 'Помилка');
+                    const errText = `Помилка збереження: ${(res && res.error) || resp.statusText}`;
+                    if (silent) showInstantToast(errText, true);
+                    else showAlert(errText, 'Помилка');
                     return;
                 }
                 const savedName = res.cafe_name || cafeName;
                 if (typeof rawSettings !== 'undefined') Object.assign(rawSettings, payload, { cafe_name: savedName });
                 const t = document.getElementById('admin-cafe-title');
                 if (t) t.textContent = savedName;
-                if (cafeNameEl) cafeNameEl.value = savedName;
+                if (cafeNameEl && document.activeElement !== cafeNameEl) cafeNameEl.value = savedName;
                 const mirror = document.getElementById('ui-cafe-name-mirror');
-                if (mirror) mirror.value = savedName;
+                if (mirror && document.activeElement !== mirror) mirror.value = savedName;
                 document.title = `Панель Керування — ${savedName}`;
                 updateAiUiLabels(enabled, res.gemini_model || model, !!res.ai_rotation_enabled);
                 renderBuilderPreview();
                 if (globalOrders.length > 0) renderOrders(globalOrders);
-                const modeInfo = res.ai_rotation_enabled ? `Ротація: ${(res.ai_rotation_models || []).join(' ↔ ')}` : `Модель: ${res.gemini_model || model}`;
-                showAlert(`Збережено!\nЗаклад: ${savedName}\n${modeInfo}`);
+                if (silent) {
+                    showInstantToast(customMsg);
+                } else {
+                    const modeInfo = res.ai_rotation_enabled ? `Ротація: ${(res.ai_rotation_models || []).join(' ↔ ')}` : `Модель: ${res.gemini_model || model}`;
+                    showAlert(`Збережено!\nЗаклад: ${savedName}\n${modeInfo}`);
+                }
             } catch (err) {
-                showAlert(`Не вдалося зберегти налаштування: ${err.message}`, 'Помилка');
+                if (silent) showInstantToast(`Помилка: ${err.message}`, true);
+                else showAlert(`Не вдалося зберегти налаштування: ${err.message}`, 'Помилка');
             }
         }
 
@@ -5925,6 +6015,7 @@ ADMIN_HTML = """
             arr.splice(toIdx, 0, item);
             renderBuilderLists();
             renderBuilderPreview();
+            saveUiConfig(true, 'Макет оновлено ✓');
         }
 
         function onBuilderDragStart(e, listType, idx) {
@@ -5948,6 +6039,7 @@ ADMIN_HTML = """
             const cb = document.getElementById(meta.toggleId);
             if (cb) cb.checked = !!checked;
             renderBuilderPreview();
+            saveUiConfig(true, 'Кнопку оновлено ✓');
         }
 
         function renderBuilderLists() {
@@ -6087,7 +6179,7 @@ ADMIN_HTML = """
             renderBuilderPreview();
         }
 
-        async function saveUiConfig() {
+        async function saveUiConfig(silent = false, customMsg = 'Сайт оновлено ✓') {
             const ui_config = {};
             Object.keys(DEFAULT_UI_CFG).forEach(k => {
                 if (k === 'header_buttons_order') { ui_config[k] = [...builderButtonsOrder]; return; }
@@ -6107,7 +6199,9 @@ ADMIN_HTML = """
                 });
                 const res = await resp.json();
                 if (!resp.ok || !res.ok) {
-                    showAlert(`Помилка збереження сайту: ${(res && res.error) || resp.statusText}`, 'Помилка');
+                    const errMsg = `Помилка збереження сайту: ${(res && res.error) || resp.statusText}`;
+                    if (silent) showInstantToast(errMsg, true);
+                    else showAlert(errMsg, 'Помилка');
                     return;
                 }
                 if (typeof rawSettings !== 'undefined') {
@@ -6117,17 +6211,20 @@ ADMIN_HTML = """
                 const t = document.getElementById('admin-cafe-title');
                 if (t && res.cafe_name) t.textContent = res.cafe_name;
                 const mainCafe = document.getElementById('setting-cafe-name');
-                if (mainCafe && res.cafe_name) mainCafe.value = res.cafe_name;
-                showAlert('Макет сайту збережено та оновлено для всіх гостей у реальному часі!');
+                if (mainCafe && res.cafe_name && document.activeElement !== mainCafe) mainCafe.value = res.cafe_name;
+                if (res.cafe_name) document.title = `Панель Керування — ${res.cafe_name}`;
+                if (silent) showInstantToast(customMsg);
+                else showAlert('Макет сайту збережено та оновлено для всіх гостей у реальному часі!');
             } catch (err) {
-                showAlert(`Помилка збереження: ${err.message}`, 'Помилка');
+                if (silent) showInstantToast(`Помилка: ${err.message}`, true);
+                else showAlert(`Помилка збереження: ${err.message}`, 'Помилка');
             }
         }
 
         function resetUiConfigDefaults() {
             if (typeof rawSettings !== 'undefined') rawSettings.ui_config = { ...DEFAULT_UI_CFG };
             populateUiConfigForm();
-            saveUiConfig();
+            saveUiConfig(true, 'Скинуто до стандартних ✓');
         }
 
         function toggleHiddenNoteTable() {
@@ -6153,16 +6250,103 @@ ADMIN_HTML = """
                 if (res && res.ok) {
                     txt.value = '';
                     if (tb) tb.value = '';
-                    showAlert('Замітку перефразовано гарною українською мовою та приховано збережено в MongoDB (db.ai_directives).');
+                    showInstantToast('Замітку перефразовано й збережено в MongoDB ✓');
                 } else {
                     showAlert((res && res.error) || 'Не вдалося зберегти замітку.', 'Помилка');
                 }
             });
         }
 
+        function bindInstantAutoSave() {
+            // 1. Миттєве авто-збереження всіх чекбоксів і селектів налаштувань
+            const autoSettingsIds = [
+                'setting-gemini-enabled',
+                'setting-gemini-autoreply',
+                'setting-gemini-model',
+                'setting-gemini-fallback',
+                'setting-ai-rotation-enabled',
+                'gemini-acc-menu',
+                'gemini-acc-orders',
+                'gemini-acc-reviews',
+                'gemini-acc-archive',
+                'setting-order-skip-accept',
+                'setting-order-skip-payment',
+                'ai-perm-menu_edit',
+                'ai-perm-menu_availability',
+                'ai-perm-menu_add',
+                'ai-perm-menu_delete',
+                'ai-perm-order_status',
+                'ai-perm-directives',
+                'ai-perm-cafe_name',
+            ];
+            autoSettingsIds.forEach(id => {
+                const el = document.getElementById(id);
+                if (!el || el.dataset.autoBound) return;
+                el.dataset.autoBound = '1';
+                el.addEventListener('change', () => {
+                    saveSystemSettings(true, 'Збережено миттєво ✓');
+                });
+            });
+
+            // 2. Збереження по Enter у текстових полях налаштувань (назва кафе, кастомна модель, список ротації)
+            const enterSettingsIds = [
+                { id: 'setting-cafe-name', msg: 'Назву кафе оновлено скрізь ✓' },
+                { id: 'setting-gemini-custom-model', msg: 'Модель AI збережено ✓' },
+                { id: 'setting-ai-rotation-models', msg: 'Список ротації збережено ✓' },
+            ];
+            enterSettingsIds.forEach(({ id, msg }) => {
+                const el = document.getElementById(id);
+                if (!el || el.dataset.enterBound) return;
+                el.dataset.enterBound = '1';
+                el.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        saveSystemSettings(true, msg);
+                        el.blur();
+                    }
+                });
+                el.addEventListener('blur', () => {
+                    if (id === 'setting-cafe-name' && el.value.trim() && rawSettings && el.value.trim() !== rawSettings.cafe_name) {
+                        saveSystemSettings(true, msg);
+                    }
+                });
+            });
+
+            // 3. Миттєве авто-збереження у Конструкторі сайту (чекбокси, іконки, Enter у підписах)
+            const autoUiChangeIds = [
+                'ui-show_cafe_name', 'ui-show_table_badge', 'ui-show_theme_btn',
+                'ui-show_status_widget', 'ui-show_category_bar',
+                'ui-icon_reviews', 'ui-icon_waiter', 'ui-icon_orders', 'ui-icon_theme', 'ui-icon_cart'
+            ];
+            autoUiChangeIds.forEach(id => {
+                const el = document.getElementById(id);
+                if (!el || el.dataset.autoBound) return;
+                el.dataset.autoBound = '1';
+                el.addEventListener('change', () => saveUiConfig(true, 'Дизайн оновлено ✓'));
+            });
+
+            const enterUiIds = [
+                'ui-cafe-name-mirror', 'ui-label_ai', 'ui-label_waiter',
+                'ui-label_reviews', 'ui-label_orders', 'ui-label_out_of_stock'
+            ];
+            enterUiIds.forEach(id => {
+                const el = document.getElementById(id);
+                if (!el || el.dataset.enterBound) return;
+                el.dataset.enterBound = '1';
+                el.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        saveUiConfig(true, id === 'ui-cafe-name-mirror' ? 'Назву кафе оновлено скрізь ✓' : 'Підпис збережено ✓');
+                        el.blur();
+                    }
+                });
+            });
+        }
+
         window.addEventListener('DOMContentLoaded', () => {
             syncModelSelectorInitial();
             populateUiConfigForm();
+            bindInstantAutoSave();
             const mainCafe = document.getElementById('setting-cafe-name');
             if (mainCafe) {
                 mainCafe.addEventListener('input', () => {
