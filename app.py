@@ -4255,7 +4255,7 @@ CUSTOMER_HTML = """
                     </div>
                 </div>
             </div>
-            <div class="relative shrink-0 z-[55]">
+            <div id="theme-toggle-wrap" class="relative shrink-0 z-[55]">
                 <button id="theme-toggle-btn" onclick="toggleThemeMenu(event)" title="Змінити тему" aria-label="Змінити тему" class="relative z-[56] icon-nav-btn w-9 h-9 rounded-full flex items-center justify-center active:scale-90 transition-transform shadow-md">
                     <i id="nav-icon-theme" class="fas fa-palette"></i>
                 </button>
@@ -4489,7 +4489,14 @@ CUSTOMER_HTML = """
             toggleVis('nav-btn-waiter', ui.show_waiter_btn !== false, 'flex');
             toggleVis('nav-btn-orders', ui.show_orders_btn !== false, 'flex');
             toggleVis('nav-btn-ai', ui.show_ai_btn !== false, 'flex');
-            toggleVis('theme-toggle-btn', ui.show_theme_btn !== false, 'flex');
+            const showThemeBtn = ui.show_theme_btn !== false && ui.show_theme_btn !== 'false' && ui.show_theme_btn !== 0;
+            toggleVis('theme-toggle-wrap', showThemeBtn, 'block');
+            toggleVis('theme-toggle-btn', showThemeBtn, 'flex');
+            const themeBtnEl = document.getElementById('theme-toggle-btn');
+            const themeWrapEl = document.getElementById('theme-toggle-wrap');
+            if (themeBtnEl) themeBtnEl.style.display = showThemeBtn ? '' : 'none';
+            if (themeWrapEl) themeWrapEl.style.display = showThemeBtn ? '' : 'none';
+            if (!showThemeBtn && typeof closeThemeMenu === 'function') closeThemeMenu();
             toggleVis('category-bar', ui.show_category_bar !== false, 'flex');
 
             // Переставляємо кнопки шапки згідно з Конструктором сайту
@@ -7986,7 +7993,7 @@ ADMIN_HTML = """
 
         async function testBackupMongo() {
             const statusEl = document.getElementById('backup-mongo-status');
-            if (statusEl) statusEl.textContent = 'Перевірка з\'єднання...';
+            if (statusEl) statusEl.textContent = "Перевірка з'єднання...";
             try {
                 const resp = await fetch('/api/admin/backup_mongo/test', {
                     method: 'POST', headers: {'Content-Type': 'application/json'}, credentials: 'same-origin',
@@ -8421,7 +8428,7 @@ DESIGN_STUDIO_HTML = """
             if (!res.ok) return toast(res.error || 'Помилка збереження', true);
             currentDraftId = res.id;
             document.getElementById('preview-frame').src = '/?preview_design=' + encodeURIComponent(res.id) + '&t=' + Date.now();
-            toast('Прев\'ю оновлено!');
+            toast("Прев'ю оновлено!");
         }
         async function applyGlobally() {
             const p = getDraftPayload();
@@ -8467,7 +8474,7 @@ DESIGN_STUDIO_HTML = """
             if (data.draft) {
                 applyDraftToInputs(data.draft);
                 document.getElementById('preview-frame').src = '/?preview_design=' + encodeURIComponent(data.draft._id) + '&t=' + Date.now();
-                toast('Чернетку оновлено AI — дивіться прев\'ю!');
+                toast("Чернетку оновлено AI — дивіться прев'ю!");
             }
         });
         socket.on('design_studio_ai_error', (data) => {
