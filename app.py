@@ -1525,6 +1525,8 @@ AI_MODEL_CATALOG = [
     {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Топовий швидкий)", "group": "Gemini 4"},
     {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon (Найпотужніший)", "group": "Gemini 4"},
     {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite (Legacy)", "group": "Legacy"},
+    {"id": "deepseek-chat", "label": "DeepSeek Chat (V3 — дуже дешева, для редагування)", "group": "DeepSeek"},
+    {"id": "deepseek-reasoner", "label": "DeepSeek Reasoner (R1 — міркування)", "group": "DeepSeek"},
 ]
 
 DEPRECATED_MODEL_MAP = {
@@ -1549,6 +1551,10 @@ FALLBACK_MODELS_ORDER = [
 ]
 
 GOOGLE_AI_PROVIDERS = {"gemini", "gemma", "google"}
+DEEPSEEK_PROVIDERS = {"deepseek"}
+
+def is_deepseek_model(model_name):
+    return (model_name or "").strip().lower().startswith("deepseek")
 
 def mask_api_key(key):
     k = (key or "").strip()
@@ -1710,9 +1716,78 @@ def get_active_ai_keys(api_keys_override=None):
             cleaned.append(key)
     return cleaned
 
+def get_active_deepseek_keys(api_keys_override=None):
+    if api_keys_override is not None:
+        api_keys = api_keys_override
+    else:
+        settings = db.settings.find_one({"_id": "system"}) or {}
+        api_keys = settings.get("api_keys", [])
+    cleaned = []
+    for item in api_keys:
+        if not isinstance(item, dict):
+            continue
+        provider = (item.get("provider") or "").strip().lower()
+        key = (item.get("key") or "").strip()
+        if provider in DEEPSEEK_PROVIDERS and item.get("active", False) and key:
+            cleaned.append(key)
+    return cleaned
+
+def _call_deepseek_model(model_name, prompt, system_instruction=None, max_output_tokens=2048, temperature=None, plain_text=False, timeout=45):
+    ds_keys = get_active_deepseek_keys()
+    if not ds_keys:
+        return None, "Не знайдено активного ключа DeepSeek (додайте ключ з провайдером DeepSeek у Налаштуваннях).", 401
+    url = "https://api.deepseek.com/chat/completions"
+    messages = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction.strip()})
+    messages.append({"role": "user", "content": prompt})
+    body = {
+        "model": model_name or "deepseek-chat",
+        "messages": messages,
+        "max_tokens": min(max_output_tokens or 2048, 8192),
+    }
+    if temperature is not None and model_name != "deepseek-reasoner":
+        body["temperature"] = float(temperature)
+    last_err = None
+    last_code = None
+    for k in ds_keys:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Authorization": f"Bearer {k}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = data.get("choices") or []
+            if choices:
+                content = str(((choices[0].get("message") or {}).get("content") or "")).strip()
+                if plain_text:
+                    content = clean_plain_text(content)
+                return content, None, None
+            last_err = "DeepSeek повернув порожню відповідь"
+        except urllib.error.HTTPError as e:
+            raw_body = e.read().decode("utf-8", errors="replace")
+            last_err = f"DeepSeek HTTP {e.code}: {raw_body[:220]}"
+            last_code = e.code
+        except Exception as e:
+            last_err = f"DeepSeek error: {e}"
+    return None, last_err, last_code
+
 get_active_gemini_keys = get_active_ai_keys
 
 def _call_single_model(model_name, keys_list, prompt, system_instruction=None, max_output_tokens=2048, temperature=None, plain_text=False, timeout=35, image_data_url=None):
+    if is_deepseek_model(model_name):
+        return _call_deepseek_model(
+            model_name=model_name,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+            plain_text=plain_text,
+            timeout=max(timeout, 45),
+        )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model_name, safe='.-_')}:generateContent"
     last_error = None
     last_code = None
@@ -1833,8 +1908,9 @@ def ask_gemini_api(
     fallback_enabled = settings.get("gemini_model_fallback", True) if fallback_override is None else fallback_override
 
     clean_keys = [k.strip() for k in (keys_list or []) if isinstance(k, str) and k.strip()]
-    if not clean_keys:
-        raise Exception("Відсутні активні API-ключі Google AI Studio (Gemini / Gemma) у налаштуваннях.")
+    has_ds = bool(get_active_deepseek_keys())
+    if not clean_keys and not (is_deepseek_model(primary_model) and has_ds):
+        raise Exception("Відсутні активні API-ключі (Gemini / Gemma / DeepSeek) у налаштуваннях.")
 
     models_to_try = [primary_model]
     if fallback_enabled:
@@ -2570,6 +2646,11 @@ def handle_menu_save(data):
             'price': float(data.get('price', 0)),
             'category': data.get('category', 'Інше'),
             'description': data.get('description', ''),
+            'ingredients': str(data.get('ingredients', '') or '').strip(),
+            'weight': str(data.get('weight', '') or '').strip(),
+            'calories': str(data.get('calories', '') or '').strip(),
+            'cook_time': str(data.get('cook_time', '') or '').strip(),
+            'allergens': str(data.get('allergens', '') or '').strip(),
             'image': data.get('image', ''),
             'available': data.get('available', True)
         }
@@ -2950,7 +3031,7 @@ def handle_chat_client_gemini(data):
     cafe_name = settings.get("cafe_name") or DEFAULT_CAFE_NAME
     keys = get_active_ai_keys()
     
-    if not settings.get('gemini_enabled') or not keys:
+    if not settings.get('gemini_enabled') or (not keys and not get_active_deepseek_keys()):
         socketio.emit('gemini_client_error', {'msg': 'SofterX AI зараз недоступний.'}, room=request.sid)
         return
     if not user_msg:
@@ -2972,6 +3053,11 @@ def handle_chat_client_gemini(data):
                 "ціна": m.get('price', 0),
                 "категорія": cat,
                 "опис": m.get('description', ''),
+                "склад": m.get('ingredients', ''),
+                "вага": m.get('weight', ''),
+                "ккал": m.get('calories', ''),
+                "час_приготування": m.get('cook_time', ''),
+                "алергени": m.get('allergens', ''),
                 "замовлено_порцій_всього": int(m.get('all_ordered_count', 0) or 0),
                 "популярність_відсоток": int(m.get('order_percent', 0) or 0),
             })
@@ -3277,7 +3363,7 @@ def handle_chat_gemini(data):
     cafe_name = settings.get("cafe_name") or DEFAULT_CAFE_NAME
     keys = get_active_ai_keys()
     
-    if not settings.get('gemini_enabled') or not keys:
+    if not settings.get('gemini_enabled') or (not keys and not get_active_deepseek_keys()):
         socketio.emit('gemini_chat_error', {'msg': 'ШІ не увімкнено або відсутні активні API-ключі у налаштуваннях.'}, room=request.sid)
         return
         
@@ -3314,6 +3400,12 @@ def handle_chat_gemini(data):
                 "ціна": item.get('price', 0),
                 "категорія": item.get('category', ''),
                 "опис": item.get('description', ''),
+                "склад": item.get('ingredients', ''),
+                "вага": item.get('weight', ''),
+                "ккал": item.get('calories', ''),
+                "час_приготування": item.get('cook_time', ''),
+                "алергени": item.get('allergens', ''),
+                "є_фото": bool(item.get('image')),
                 "доступно": item.get('available', True),
                 "продано_раз": item.get('sales_count', 0),
                 "всього_замовлено": item.get('all_ordered_count', 0),
@@ -3440,12 +3532,12 @@ def handle_chat_gemini(data):
         "Доступні приховані теги (сервер автоматично їх вирізає та виконує):\n"
         "1. ПРИХОВАНА ВКАЗІВКА ДЛЯ КЛІЄНТСЬКОГО AI:\n"
         "   [SET_CLIENT_DIRECTIVE:{\"scope\":\"all\",\"directive\":\"...\"}] або {\"scope\":\"table\",\"table\":\"5\",\"directive\":\"...\"}\n"
-        "2. ОНОВИТИ СТРАВУ:\n"
-        "   [UPDATE_MENU_ITEM:{\"id\":\"точний_id\",\"name\":\"...\",\"category\":\"...\",\"price\":120,\"description\":\"...\",\"image\":\"url\",\"available\":false}]\n"
+        "2. ОНОВИТИ СТРАВУ (включно зі складом, вагою, калоріями, часом приготування, алергенами та фото):\n"
+        "   [UPDATE_MENU_ITEM:{\"id\":\"точний_id\",\"name\":\"...\",\"category\":\"...\",\"price\":120,\"description\":\"...\",\"ingredients\":\"інгредієнт 1, інгредієнт 2\",\"weight\":\"250 г\",\"calories\":\"320 ккал\",\"cook_time\":\"15 хв\",\"allergens\":\"молочні продукти\",\"image\":\"url\",\"available\":false}]\n"
         "3. ДОДАТИ 1 СТРАВУ (якщо не вказати image_query/image, сервер сам знайде фото в інтернеті!):\n"
-        "   [ADD_MENU_ITEM:{\"name\":\"Назва\",\"category\":\"Категорія\",\"price\":100,\"description\":\"Опис\",\"image_query\":\"english food query\",\"available\":true}]\n"
+        "   [ADD_MENU_ITEM:{\"name\":\"Назва\",\"category\":\"Категорія\",\"price\":100,\"description\":\"Опис\",\"ingredients\":\"інгредієнт 1, інгредієнт 2\",\"weight\":\"250 г\",\"calories\":\"320 ккал\",\"cook_time\":\"10 хв\",\"allergens\":\"\",\"image_query\":\"english food query\",\"available\":true}]\n"
         "4. МАСОВО ДОДАТИ БАГАТО СТРАВ (наприклад 20 страв з картинками одразу!):\n"
-        "   [BULK_ADD_MENU:[{\"name\":\"Борщ\",\"category\":\"Перші страви\",\"price\":145,\"description\":\"...\",\"image_query\":\"ukrainian borscht soup\",\"available\":true}, ...]]\n"
+        "   [BULK_ADD_MENU:[{\"name\":\"Борщ\",\"category\":\"Перші страви\",\"price\":145,\"description\":\"...\",\"ingredients\":\"буряк, капуста, картопля, м'ясо\",\"weight\":\"350 г\",\"calories\":\"280 ккал\",\"cook_time\":\"20 хв\",\"image_query\":\"ukrainian borscht soup\",\"available\":true}, ...]]\n"
         "5. ВИДАЛИТИ СТРАВУ: [DELETE_MENU_ITEM:{\"id\":\"...\",\"name\":\"...\"}]\n"
         "6. СТАТУС ЗАМОВЛЕННЯ: [SET_ORDER_STATUS:{\"id\":\"...\",\"order_number\":12,\"status\":\"cooking\"}]\n"
         "7. НАЗВА ЗАКЛАДУ: [SET_CAFE_NAME:{\"name\":\"Нова назва\"}]\n"
@@ -3555,6 +3647,9 @@ def handle_chat_gemini(data):
                             patch["category"] = str(upd_payload.get("category")).strip()
                         if upd_payload.get("description") is not None:
                             patch["description"] = str(upd_payload.get("description")).strip()
+                        for extra_f in ("ingredients", "weight", "calories", "cook_time", "allergens", "image"):
+                            if upd_payload.get(extra_f) is not None:
+                                patch[extra_f] = str(upd_payload.get(extra_f)).strip()
                         if upd_payload.get("price") is not None:
                             try:
                                 patch["price"] = float(upd_payload.get("price"))
@@ -3616,6 +3711,11 @@ def handle_chat_gemini(data):
                         "category": str(raw_item.get("category") or "Інше").strip(),
                         "price": price_val,
                         "description": str(raw_item.get("description") or "").strip(),
+                        "ingredients": str(raw_item.get("ingredients") or "").strip(),
+                        "weight": str(raw_item.get("weight") or "").strip(),
+                        "calories": str(raw_item.get("calories") or "").strip(),
+                        "cook_time": str(raw_item.get("cook_time") or "").strip(),
+                        "allergens": str(raw_item.get("allergens") or "").strip(),
                         "image": img_url,
                         "available": bool(raw_item.get("available", True)),
                     }
@@ -4890,13 +4990,13 @@ CUSTOMER_HTML = """
                     : `<div class="relative w-full h-32 bg-zinc-900 flex items-center justify-center text-zinc-600 text-2xl rounded-t-2xl overflow-hidden"><i class="fas fa-utensils"></i>${pctPill}${oosOverlay}</div>`;
 
                 const cardHtml = `
-                    <div id="menu-item-${item._id}" class="glass-card rounded-2xl flex flex-col justify-between overflow-hidden transition-all duration-300 ${!avail ? 'opacity-55 grayscale' : ''} ${isTarget ? 'ai-item-highlight' : ''}">
+                    <div id="menu-item-${item._id}" onclick="openDishDetailModal('${item._id}')" class="glass-card rounded-2xl flex flex-col justify-between overflow-hidden transition-all duration-300 cursor-pointer active:scale-[0.98] ${!avail ? 'opacity-55 grayscale' : ''} ${isTarget ? 'ai-item-highlight' : ''}">
                         ${img}
                         <div class="p-2.5 flex flex-col flex-1">
                             <h3 class="font-black text-[11px] text-zinc-100 line-clamp-2 leading-tight">${escapeHtml(item.name)}</h3>
                             <div class="mt-auto pt-2 flex items-center justify-between gap-1">
                                 <span class="text-xs font-black text-indigo-400">${item.price} ₴</span>
-                                ${avail ? `<button onclick="addToCart('${item._id}')" class="bg-indigo-600 active:bg-indigo-500 w-7 h-7 rounded-lg font-black text-white flex items-center justify-center shadow-md shrink-0"><i class="fas fa-plus text-[10px]"></i></button>` : `<span class="text-[8px] bg-zinc-800 text-zinc-300 px-1.5 py-0.5 rounded font-bold uppercase text-right leading-tight">${escapeHtml(oosLabel)}</span>`}
+                                ${avail ? `<button onclick="event.stopPropagation(); addToCart('${item._id}')" class="bg-indigo-600 active:bg-indigo-500 w-7 h-7 rounded-lg font-black text-white flex items-center justify-center shadow-md shrink-0"><i class="fas fa-plus text-[10px]"></i></button>` : `<span class="text-[8px] bg-zinc-800 text-zinc-300 px-1.5 py-0.5 rounded font-bold uppercase text-right leading-tight">${escapeHtml(oosLabel)}</span>`}
                             </div>
                         </div>
                     </div>`;
@@ -5296,6 +5396,194 @@ CUSTOMER_HTML = """
             }
         })();
     </script>
+    <!-- ПОВНИЙ ПЕРЕГЛЯД СТРАВИ (ОФОРМЛЕНО ПІД АКТИВНУ ТЕМУ) -->
+    <div id="dish-detail-modal" class="fixed inset-0 z-[90] hidden items-end sm:items-center justify-center p-0 sm:p-4 bg-black/75 backdrop-blur-sm" onclick="if(event.target === this) closeDishDetailModal()">
+        <div class="w-full sm:max-w-lg max-h-[92vh] rounded-t-3xl sm:rounded-3xl overflow-hidden flex flex-col shadow-2xl border transition-all" style="background-color: var(--bg-panel); border-color: var(--border-color); color: var(--text-base);">
+            <div class="relative shrink-0" style="background-color: var(--bg-panel-soft);">
+                <div id="dish-detail-hero" class="w-full h-64 sm:h-72 flex items-center justify-center overflow-hidden cursor-zoom-in" onclick="openDishImageZoom()">
+                    <i class="fas fa-utensils text-5xl opacity-30"></i>
+                </div>
+                <button type="button" onclick="closeDishDetailModal()" aria-label="Закрити" class="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/60 backdrop-blur-md text-white flex items-center justify-center border border-white/20 active:scale-90 transition-transform">
+                    <i class="fas fa-times text-sm"></i>
+                </button>
+                <div id="dish-detail-badges" class="absolute bottom-3 left-3 flex flex-wrap gap-1.5"></div>
+            </div>
+            <div class="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 hide-scroll">
+                <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                        <div id="dish-detail-category" class="text-[10px] font-black uppercase tracking-widest mb-1" style="color: var(--btn-soft-text);"></div>
+                        <h2 id="dish-detail-name" class="text-xl font-black leading-tight" style="color: var(--text-base);"></h2>
+                    </div>
+                    <div id="dish-detail-price" class="text-xl font-black shrink-0 px-3 py-1 rounded-2xl border" style="background-color: var(--btn-soft-bg); border-color: var(--btn-soft-border); color: var(--btn-soft-text);"></div>
+                </div>
+
+                <div id="dish-detail-meta" class="hidden flex-wrap gap-2"></div>
+
+                <div id="dish-detail-desc-wrap" class="space-y-1.5">
+                    <div class="text-[10px] font-black uppercase tracking-widest" style="color: var(--text-muted);"><i class="fas fa-align-left mr-1"></i> Опис</div>
+                    <p id="dish-detail-desc" class="text-sm leading-relaxed" style="color: var(--text-base);"></p>
+                </div>
+
+                <div id="dish-detail-ing-wrap" class="hidden space-y-2">
+                    <div class="text-[10px] font-black uppercase tracking-widest" style="color: var(--text-muted);"><i class="fas fa-leaf mr-1"></i> Склад</div>
+                    <div id="dish-detail-ingredients" class="flex flex-wrap gap-1.5"></div>
+                </div>
+
+                <div id="dish-detail-allergens-wrap" class="hidden rounded-2xl p-3 border text-xs flex items-start gap-2" style="background-color: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.35); color: #fbbf24;">
+                    <i class="fas fa-triangle-exclamation mt-0.5 shrink-0"></i>
+                    <div><span class="font-black uppercase text-[10px] tracking-wider block">Алергени</span><span id="dish-detail-allergens"></span></div>
+                </div>
+            </div>
+            <div class="p-3.5 sm:p-4 border-t shrink-0 flex items-center gap-3" style="background-color: var(--bg-panel-soft); border-color: var(--border-color);">
+                <div id="dish-detail-stepper" class="flex items-center rounded-2xl border overflow-hidden shrink-0" style="background-color: var(--bg-panel); border-color: var(--border-color);">
+                    <button type="button" onclick="changeDishDetailQty(-1)" class="w-10 h-11 font-black text-base active:scale-90 transition-transform" style="color: var(--text-base);">−</button>
+                    <span id="dish-detail-qty" class="w-8 text-center font-black text-sm" style="color: var(--text-base);">1</span>
+                    <button type="button" onclick="changeDishDetailQty(1)" class="w-10 h-11 font-black text-base active:scale-90 transition-transform" style="color: var(--text-base);">+</button>
+                </div>
+                <button type="button" id="dish-detail-add-btn" onclick="addDishDetailToCart()" class="flex-1 h-11 rounded-2xl font-black text-sm shadow-lg active:scale-[0.98] transition-transform flex items-center justify-center gap-2" style="background-color: var(--accent); color: var(--accent-text);">
+                    <i class="fas fa-shopping-basket"></i>
+                    <span id="dish-detail-add-label">Додати в кошик</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <div id="dish-image-lightbox" class="fixed inset-0 z-[100] hidden items-center justify-center bg-black/95 p-3" onclick="closeDishImageZoom()">
+        <button type="button" onclick="closeDishImageZoom()" class="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/10 text-white flex items-center justify-center border border-white/20"><i class="fas fa-times"></i></button>
+        <img id="dish-lightbox-img" src="" alt="" class="max-w-full max-h-full object-contain rounded-2xl shadow-2xl">
+    </div>
+
+    <script>
+        let _activeDetailDish = null;
+        let _activeDetailQty = 1;
+
+        function openDishDetailModal(id) {
+            const item = menuItems.find(m => String(m._id) === String(id));
+            if (!item) return;
+            _activeDetailDish = item;
+            _activeDetailQty = 1;
+
+            const hero = document.getElementById('dish-detail-hero');
+            if (item.image) {
+                hero.innerHTML = `<img src="${escapeHtml(item.image)}" alt="${escapeHtml(item.name)}" class="w-full h-full object-cover" />`;
+                hero.classList.add('cursor-zoom-in');
+            } else {
+                hero.innerHTML = `<div class="w-full h-full flex flex-col items-center justify-center gap-2 opacity-40" style="color: var(--text-muted);"><i class="fas fa-utensils text-5xl"></i><span class="text-[10px] font-bold uppercase">Фото відсутнє</span></div>`;
+                hero.classList.remove('cursor-zoom-in');
+            }
+
+            const avail = item.available !== false;
+            const oosLabel = (cafeConfig.ui_config && cafeConfig.ui_config.label_out_of_stock) ? cafeConfig.ui_config.label_out_of_stock : 'Немає в наявності';
+            const badges = [];
+            if (parseInt(item.order_percent || 0) > 0) {
+                badges.push(`<span class="bg-black/70 backdrop-blur-md text-white text-[10px] font-black px-2.5 py-1 rounded-full border border-white/20"><i class="fas fa-fire text-amber-400 mr-1"></i>${parseInt(item.order_percent)}% гостей обрали</span>`);
+            }
+            if (!avail) {
+                badges.push(`<span class="bg-red-600/90 text-white text-[10px] font-black px-2.5 py-1 rounded-full uppercase">${escapeHtml(oosLabel)}</span>`);
+            }
+            if (item.image) {
+                badges.push(`<span class="bg-black/60 backdrop-blur-md text-white text-[9px] font-bold px-2 py-1 rounded-full border border-white/15"><i class="fas fa-expand mr-1"></i>Натисни для повного фото</span>`);
+            }
+            document.getElementById('dish-detail-badges').innerHTML = badges.join('');
+
+            document.getElementById('dish-detail-category').textContent = item.category || 'Меню';
+            document.getElementById('dish-detail-name').textContent = item.name || '';
+            document.getElementById('dish-detail-price').textContent = `${item.price} ₴`;
+
+            const metaChips = [];
+            if (item.weight) metaChips.push(`<span class="text-[11px] font-bold px-2.5 py-1 rounded-xl border" style="background-color: var(--bg-panel-soft); border-color: var(--border-color); color: var(--text-base);"><i class="fas fa-weight-hanging mr-1 opacity-70"></i>${escapeHtml(item.weight)}</span>`);
+            if (item.calories) metaChips.push(`<span class="text-[11px] font-bold px-2.5 py-1 rounded-xl border" style="background-color: var(--bg-panel-soft); border-color: var(--border-color); color: var(--text-base);"><i class="fas fa-bolt mr-1 opacity-70"></i>${escapeHtml(item.calories)}</span>`);
+            if (item.cook_time) metaChips.push(`<span class="text-[11px] font-bold px-2.5 py-1 rounded-xl border" style="background-color: var(--bg-panel-soft); border-color: var(--border-color); color: var(--text-base);"><i class="fas fa-clock mr-1 opacity-70"></i>${escapeHtml(item.cook_time)}</span>`);
+            const metaWrap = document.getElementById('dish-detail-meta');
+            if (metaChips.length) {
+                metaWrap.innerHTML = metaChips.join('');
+                metaWrap.classList.remove('hidden'); metaWrap.classList.add('flex');
+            } else {
+                metaWrap.classList.add('hidden'); metaWrap.classList.remove('flex');
+            }
+
+            const descWrap = document.getElementById('dish-detail-desc-wrap');
+            const descEl = document.getElementById('dish-detail-desc');
+            if (item.description && String(item.description).trim()) {
+                descEl.textContent = item.description;
+                descWrap.classList.remove('hidden');
+            } else {
+                descEl.textContent = 'Свіжа фірмова страва, приготована нашою кухнею спеціально для вас.';
+                descWrap.classList.remove('hidden');
+            }
+
+            const ingWrap = document.getElementById('dish-detail-ing-wrap');
+            const ingEl = document.getElementById('dish-detail-ingredients');
+            const ingRaw = String(item.ingredients || '').trim();
+            if (ingRaw) {
+                const parts = ingRaw.split(/[,;\\r\\n]+/).map(s => s.trim()).filter(Boolean);
+                ingEl.innerHTML = parts.map(p => `<span class="text-xs font-semibold px-2.5 py-1 rounded-xl border" style="background-color: var(--btn-soft-bg); border-color: var(--btn-soft-border); color: var(--btn-soft-text);">${escapeHtml(p)}</span>`).join('');
+                ingWrap.classList.remove('hidden');
+            } else {
+                ingWrap.classList.add('hidden');
+            }
+
+            const allWrap = document.getElementById('dish-detail-allergens-wrap');
+            if (item.allergens && String(item.allergens).trim()) {
+                document.getElementById('dish-detail-allergens').textContent = item.allergens;
+                allWrap.classList.remove('hidden');
+            } else {
+                allWrap.classList.add('hidden');
+            }
+
+            const stepper = document.getElementById('dish-detail-stepper');
+            const addBtn = document.getElementById('dish-detail-add-btn');
+            if (avail) {
+                stepper.classList.remove('hidden');
+                addBtn.disabled = false;
+                addBtn.style.opacity = '1';
+                updateDishDetailAddLabel();
+            } else {
+                stepper.classList.add('hidden');
+                addBtn.disabled = true;
+                addBtn.style.opacity = '0.5';
+                document.getElementById('dish-detail-add-label').textContent = oosLabel;
+            }
+
+            const modal = document.getElementById('dish-detail-modal');
+            modal.classList.remove('hidden'); modal.classList.add('flex');
+        }
+
+        function updateDishDetailAddLabel() {
+            if (!_activeDetailDish) return;
+            document.getElementById('dish-detail-qty').textContent = String(_activeDetailQty);
+            const sum = (Number(_activeDetailDish.price || 0) * _activeDetailQty).toFixed(0);
+            document.getElementById('dish-detail-add-label').textContent = `Додати в кошик • ${sum} ₴`;
+        }
+        function changeDishDetailQty(delta) {
+            _activeDetailQty = Math.max(1, Math.min(30, _activeDetailQty + delta));
+            updateDishDetailAddLabel();
+        }
+        function addDishDetailToCart() {
+            if (!_activeDetailDish || _activeDetailDish.available === false) return;
+            const id = _activeDetailDish._id;
+            cart[id] = (cart[id] || 0) + _activeDetailQty;
+            updateCartUI();
+            sendLiveTelemetry();
+            showToast(`Додано ${_activeDetailQty}× «${_activeDetailDish.name}» у кошик`, 'Кошик');
+            closeDishDetailModal();
+        }
+        function closeDishDetailModal() {
+            const modal = document.getElementById('dish-detail-modal');
+            if (modal) { modal.classList.add('hidden'); modal.classList.remove('flex'); }
+        }
+        function openDishImageZoom() {
+            if (!_activeDetailDish || !_activeDetailDish.image) return;
+            document.getElementById('dish-lightbox-img').src = _activeDetailDish.image;
+            const lb = document.getElementById('dish-image-lightbox');
+            lb.classList.remove('hidden'); lb.classList.add('flex');
+        }
+        function closeDishImageZoom() {
+            const lb = document.getElementById('dish-image-lightbox');
+            if (lb) { lb.classList.add('hidden'); lb.classList.remove('flex'); }
+        }
+    </script>
+
     <div id="softerx-design-bottom">{{ design_html_bottom | safe }}</div>
     {% if design_js %}<script id="softerx-design-js">try { {{ design_js | safe }} } catch(e) { console.warn('Design plugin JS:', e); }</script>{% endif %}
 </body>
@@ -5477,8 +5765,30 @@ ADMIN_HTML = """
                     <input type="text" id="menu-category" required placeholder="Напр: Бургери, Напої" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-zinc-200 focus:outline-none focus:border-indigo-500">
                 </div>
                 <div>
-                    <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Опис складу</label>
-                    <textarea id="menu-description" rows="2" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-zinc-200 focus:outline-none focus:border-indigo-500 resize-none"></textarea>
+                    <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Опис страви</label>
+                    <textarea id="menu-description" rows="2" placeholder="Апетитний опис для гостей..." class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-zinc-200 focus:outline-none focus:border-indigo-500 resize-none"></textarea>
+                </div>
+                <div>
+                    <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Склад (через кому)</label>
+                    <textarea id="menu-ingredients" rows="2" placeholder="Напр: курка гриль, салат айсберг, пармезан, соус цезар, крутони" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 text-zinc-200 focus:outline-none focus:border-indigo-500 resize-none"></textarea>
+                </div>
+                <div class="grid grid-cols-3 gap-2">
+                    <div>
+                        <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Вага / об'єм</label>
+                        <input type="text" id="menu-weight" placeholder="250 г" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-zinc-200 focus:outline-none focus:border-indigo-500">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Калорії</label>
+                        <input type="text" id="menu-calories" placeholder="320 ккал" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-zinc-200 focus:outline-none focus:border-indigo-500">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Час</label>
+                        <input type="text" id="menu-cook-time" placeholder="15 хв" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-zinc-200 focus:outline-none focus:border-indigo-500">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-[10px] font-bold text-zinc-500 uppercase mb-1">Алергени (необов'язково)</label>
+                    <input type="text" id="menu-allergens" placeholder="Напр: глютен, молочні продукти, горіхи" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 text-zinc-200 focus:outline-none focus:border-indigo-500">
                 </div>
                 
                 <div>
@@ -5693,6 +6003,10 @@ ADMIN_HTML = """
                             <option value="gemini-helium" {% if settings.gemini_model == 'gemini-helium' %}selected{% endif %}>Gemini Helium (Швидкий Gemini 4)</option>
                             <option value="gemini-4-neon" {% if settings.gemini_model == 'gemini-4-neon' %}selected{% endif %}>Gemini 4 Neon (Топовий швидкий)</option>
                             <option value="gemini-4-carbon" {% if settings.gemini_model == 'gemini-4-carbon' %}selected{% endif %}>Gemini 4 Carbon (Найпотужніший)</option>
+                        </optgroup>
+                        <optgroup label="DeepSeek (Дешеве API, чудово для редагування)">
+                            <option value="deepseek-chat" {% if settings.gemini_model == 'deepseek-chat' %}selected{% endif %}>DeepSeek Chat (V3 — дуже дешева, швидка)</option>
+                            <option value="deepseek-reasoner" {% if settings.gemini_model == 'deepseek-reasoner' %}selected{% endif %}>DeepSeek Reasoner (R1 — міркування)</option>
                         </optgroup>
                         <optgroup label="Legacy (Старі проєкти)">
                             <option value="gemini-2.5-flash-lite" {% if settings.gemini_model == 'gemini-2.5-flash-lite' %}selected{% endif %}>Gemini 2.5 Flash-Lite (Legacy)</option>
@@ -6594,7 +6908,7 @@ ADMIN_HTML = """
                             <span class="text-[11px] font-black text-indigo-400">${item.price} ₴</span>
                             <div class="flex items-center gap-2">
                                 <button onclick="toggleMenuAvailability('${item._id}')" title="${avail ? 'Позначити: немає в наявності' : 'Повернути в наявність'}" class="text-[9px] font-bold px-1.5 py-0.5 rounded border ${avail ? 'border-emerald-500/40 text-emerald-400 bg-emerald-500/10' : 'border-zinc-600 text-zinc-300 bg-zinc-800'}">${avail ? 'Є' : 'Немає'}</button>
-                                <button onclick="editMenuItem('${item._id}', '${escapeHtml(item.name)}', '${escapeHtml(item.category)}', ${item.price}, '${escapeHtml(item.description)}', '${escapeHtml(item.image)}', ${avail})" class="text-indigo-400 text-[10px] font-bold"><i class="fas fa-edit"></i></button>
+                                <button onclick="editMenuItemById('${item._id}')" class="text-indigo-400 text-[10px] font-bold"><i class="fas fa-edit"></i></button>
                                 <button onclick="deleteMenuItem('${item._id}')" class="text-red-500 text-[10px] font-bold"><i class="fas fa-trash"></i></button>
                             </div>
                         </div>
@@ -6611,16 +6925,33 @@ ADMIN_HTML = """
                 category: document.getElementById('menu-category').value,
                 price: parseFloat(document.getElementById('menu-price').value),
                 description: document.getElementById('menu-description').value,
+                ingredients: (document.getElementById('menu-ingredients') || {}).value || '',
+                weight: (document.getElementById('menu-weight') || {}).value || '',
+                calories: (document.getElementById('menu-calories') || {}).value || '',
+                cook_time: (document.getElementById('menu-cook-time') || {}).value || '',
+                allergens: (document.getElementById('menu-allergens') || {}).value || '',
                 image: document.getElementById('menu-image').value,
                 available: document.getElementById('menu-available').checked
             });
             resetMenuForm();
         }
 
-        function editMenuItem(id, name, cat, price, desc, img, avail) {
+        function editMenuItemById(id) {
+            const item = globalMenu.find(i => String(i._id) === String(id));
+            if (!item) return;
+            editMenuItem(item._id, item.name, item.category, item.price, item.description || '', item.image || '', item.available !== false, item);
+        }
+
+        function editMenuItem(id, name, cat, price, desc, img, avail, fullObj = null) {
             document.getElementById('menu-id').value = id; document.getElementById('menu-name').value = name;
             document.getElementById('menu-category').value = cat; document.getElementById('menu-price').value = price;
             document.getElementById('menu-description').value = desc; document.getElementById('menu-image').value = img;
+            const _set = (eid, val) => { const el = document.getElementById(eid); if (el) el.value = val || ''; };
+            _set('menu-ingredients', fullObj ? fullObj.ingredients : '');
+            _set('menu-weight', fullObj ? fullObj.weight : '');
+            _set('menu-calories', fullObj ? fullObj.calories : '');
+            _set('menu-cook-time', fullObj ? fullObj.cook_time : '');
+            _set('menu-allergens', fullObj ? fullObj.allergens : '');
             document.getElementById('menu-available').checked = (avail === 'true' || avail === true);
             const ind = document.getElementById('file-name-indicator'); const icon = document.getElementById('drop-icon');
             if(img) { ind.innerText = 'Встановлено фото'; ind.classList.add('text-indigo-400'); icon.className = "fas fa-image text-lg text-indigo-500"; }
@@ -6992,6 +7323,7 @@ ADMIN_HTML = """
                     <select onchange="updateApiKey(${index}, 'provider', this.value); renderApiKeys();" class="bg-zinc-900 text-zinc-300 text-[10px] p-1.5 rounded border border-zinc-800 focus:outline-none focus:border-indigo-500 shrink-0">
                         <option value="gemini" ${k.provider === 'gemini' ? 'selected' : ''}>Gemini / Gemma</option>
                         <option value="gemma" ${k.provider === 'gemma' ? 'selected' : ''}>Gemma 4</option>
+                        <option value="deepseek" ${k.provider === 'deepseek' ? 'selected' : ''}>DeepSeek (дешеве API)</option>
                         <option value="dall-e" ${k.provider === 'dall-e' ? 'selected' : ''}>DALL-E</option>
                         <option value="nanobanana" ${k.provider === 'nanobanana' ? 'selected' : ''}>Nano Banana</option>
                     </select>
