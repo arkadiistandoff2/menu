@@ -130,6 +130,7 @@ DEFAULT_BACKUP_DB_SETTINGS = {
 }
 
 DEFAULT_ROTATION_MODELS = ["gemini-3.5-flash-lite", "gemma-4-26b-a4b-it"]
+DEFAULT_FALLBACK_MODELS = ["gemma-4-26b-a4b-it", "gemini-3.5-flash-lite", "gemma-4-31b-it", "gemini-3.6-flash", "deepseek-chat"]
 _ai_rotation_lock = threading.Lock()
 _ai_rotation_counter = 0
 
@@ -151,6 +152,7 @@ try:
             "gemini_enabled": False,
             "gemini_model": DEFAULT_AI_MODEL,
             "gemini_model_fallback": True,
+            "ai_fallback_models": list(DEFAULT_FALLBACK_MODELS),
             "ai_rotation_enabled": False,
             "ai_rotation_models": list(DEFAULT_ROTATION_MODELS),
             "api_keys": [
@@ -177,6 +179,8 @@ try:
             patch["gemini_model"] = DEFAULT_AI_MODEL
         if "gemini_model_fallback" not in existing_settings:
             patch["gemini_model_fallback"] = True
+        if not isinstance(existing_settings.get("ai_fallback_models"), list):
+            patch["ai_fallback_models"] = list(DEFAULT_FALLBACK_MODELS)
         if "ai_rotation_enabled" not in existing_settings:
             patch["ai_rotation_enabled"] = False
         if not isinstance(existing_settings.get("ai_rotation_models"), list) or not existing_settings.get("ai_rotation_models"):
@@ -559,6 +563,11 @@ def get_system_settings():
         s["gemini_model"] = DEFAULT_AI_MODEL
     if "gemini_model_fallback" not in s:
         s["gemini_model_fallback"] = True
+    fb_models = s.get("ai_fallback_models")
+    if not isinstance(fb_models, list):
+        s["ai_fallback_models"] = list(DEFAULT_FALLBACK_MODELS)
+    else:
+        s["ai_fallback_models"] = [str(m).strip() for m in fb_models if str(m).strip()]
     if "ai_rotation_enabled" not in s:
         s["ai_rotation_enabled"] = False
     rot = s.get("ai_rotation_models")
@@ -1249,36 +1258,76 @@ def get_404_chats_summary():
 # ==============================================================================
 # 2.0d. ПЛАНУВАЛЬНИК ТАЙМЕРІВ AI (MONGODB) + МИГАННЯ ТЕМ / РЕКОМЕНДАЦІЇ
 # ==============================================================================
+_UA_ORDINAL_TABLES = {
+    "перш": "1", "один": "1", "1-й": "1", "1й": "1",
+    "друг": "2", "два": "2", "2-й": "2", "2й": "2",
+    "трет": "3", "три": "3", "3-й": "3", "3й": "3",
+    "четверт": "4", "чотири": "4", "4-й": "4", "4й": "4",
+    "п'ят": "5", "пят": "5", "5-й": "5", "5й": "5",
+    "шост": "6", "шіст": "6", "6-й": "6", "6й": "6",
+    "сьом": "7", "сім": "7", "7-й": "7", "7й": "7",
+    "восьм": "8", "вісім": "8", "8-й": "8", "8й": "8",
+    "дев'ят": "9", "девят": "9", "9-й": "9", "9й": "9",
+    "десят": "10", "10-й": "10", "10й": "10",
+}
+
+def normalize_target_spec(target):
+    """Нормалізує ціль ('all', 'table:1', 'столик 1', 'перший стіл', '#1', 1) у (key, table_num)."""
+    raw = str(target if target is not None else "all").strip().lower()
+    if not raw or raw in ("all", "*", "всі", "усі", "всім", "усім", "everyone"):
+        return "all", None
+    # Спочатку пробуємо витягти число з рядка (table:1, table_1, table 1, стіл #1, столик 1, 1)
+    m = re.search(r"\d+", raw)
+    if m:
+        num = m.group(0).lstrip("0") or "0"
+        return f"table:{num}", num
+    # Якщо числа немає — перевіряємо українські порядкові (перший стіл -> 1)
+    for stem, num in _UA_ORDINAL_TABLES.items():
+        if stem in raw:
+            return f"table:{num}", num
+    cleaned = raw.replace("table:", "").replace("table_", "").replace("столик", "").replace("столу", "").replace("стіл", "").replace("#", "").strip()
+    if not cleaned or cleaned in ("all", "*", "всі", "усі"):
+        return "all", None
+    return f"table:{cleaned}", cleaned
+
 def _emit_to_target(target, event_name, payload):
-    """Відправляє подію всім ('all') або конкретному столику ('table:1' / '1')."""
-    tgt = str(target or "all").strip().lower()
-    if tgt in ("all", "*"):
-        socketio.emit(event_name, {**payload, "uuid": "all"})
+    """Відправляє подію всім ('all') або строго конкретному столику ('table:1' / '1')."""
+    key, t_num = normalize_target_spec(target)
+    base_payload = dict(payload or {})
+    if key == "all":
+        socketio.emit(event_name, {**base_payload, "uuid": "all", "target_table": "all"})
         return 1
-    t_num = tgt.replace("table:", "").replace("стіл", "").strip()
+    sent_sids = set()
     matched = 0
     for uid, dev in list(active_devices.items()):
-        if str(dev.get("table", "")).strip() == t_num:
-            socketio.emit(event_name, {**payload, "uuid": uid})
+        _, dev_t = normalize_target_spec(dev.get("table", ""))
+        sid = dev.get("sid")
+        if dev_t == t_num and sid and sid not in sent_sids:
+            socketio.emit(event_name, {**base_payload, "uuid": uid, "target_table": t_num}, room=sid)
+            sent_sids.add(sid)
             matched += 1
+    # Завжди додатково шлемо в Socket.IO кімнату table:<N>, якщо там є хтось, хто не потрапив у sent_sids
     if matched == 0:
-        # fallback broadcast tagged by table
-        socketio.emit(event_name, {**payload, "uuid": f"table:{t_num}", "target_table": t_num})
+        socketio.emit(event_name, {**base_payload, "uuid": f"table:{t_num}", "target_table": t_num}, room=f"table:{t_num}")
     return matched
 
 def stop_theme_flash(target="all"):
-    key = str(target or "all").strip().lower()
-    if key in _active_flash_tasks:
+    key, _ = normalize_target_spec(target)
+    if key == "all":
+        for task in list(_active_flash_tasks.values()):
+            task["stop"] = True
+        _active_flash_tasks.clear()
+    elif key in _active_flash_tasks:
         _active_flash_tasks[key]["stop"] = True
 
 def start_theme_flash(target="all", themes=None, interval_sec=1.0, duration_sec=10.0, restore_previous=True):
     """Мигає темами кожні interval_sec секунд протягом duration_sec секунд."""
-    valid_list = [t for t in (themes or ["dark", "neon", "cyberpunk", "sakura", "light", "matrix"]) if str(t).lower() in VALID_THEMES]
+    valid_list = [str(t).strip().lower() for t in (themes or ["dark", "neon", "cyberpunk", "sakura", "light", "matrix"]) if str(t).strip().lower() in VALID_THEMES]
     if len(valid_list) < 2:
         valid_list = ["dark", "neon", "cyberpunk", "light"]
     interval_sec = max(0.3, min(60.0, float(interval_sec or 1.0)))
     duration_sec = max(1.0, min(600.0, float(duration_sec or 10.0)))
-    key = str(target or "all").strip().lower()
+    key, _ = normalize_target_spec(target)
     stop_theme_flash(key)
     token = {"stop": False}
     _active_flash_tasks[key] = token
@@ -1308,7 +1357,11 @@ def start_theme_flash(target="all", themes=None, interval_sec=1.0, duration_sec=
                 "save_prev": (idx == 0),
             })
             idx += 1
-            eventlet.sleep(interval_sec)
+            sleep_left = interval_sec
+            while sleep_left > 0 and not token["stop"]:
+                step = min(0.25, sleep_left)
+                eventlet.sleep(step)
+                sleep_left -= step
         if restore_previous and not token["stop"]:
             _emit_to_target(key, "client_puppet_action", {
                 "type": "revert_theme",
@@ -1525,6 +1578,9 @@ AI_MODEL_CATALOG = [
     {"id": "gemini-4-neon", "label": "Gemini 4 Neon (Топовий швидкий)", "group": "Gemini 4"},
     {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon (Найпотужніший)", "group": "Gemini 4"},
     {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite (Legacy)", "group": "Legacy"},
+    {"id": "deepseek-v4", "label": "DeepSeek V4 (Потужна для коду та плагінів)", "group": "DeepSeek"},
+    {"id": "deepseek-v4-pro", "label": "DeepSeek V4 Pro (Максимальна для коду/архітектури)", "group": "DeepSeek"},
+    {"id": "deepseek-coder", "label": "DeepSeek Coder (Спеціалізована для плагінів/JS/CSS)", "group": "DeepSeek"},
     {"id": "deepseek-chat", "label": "DeepSeek Chat (V3 — дуже дешева, для редагування)", "group": "DeepSeek"},
     {"id": "deepseek-reasoner", "label": "DeepSeek Reasoner (R1 — міркування)", "group": "DeepSeek"},
 ]
@@ -1548,6 +1604,7 @@ FALLBACK_MODELS_ORDER = [
     "gemini-3.5-flash-lite",
     "gemma-4-31b-it",
     "gemini-3.6-flash",
+    "deepseek-chat",
 ]
 
 GOOGLE_AI_PROVIDERS = {"gemini", "gemma", "google"}
@@ -1889,6 +1946,8 @@ def ask_gemini_api(
     plain_text=False,
     timeout=35,
     image_data_url=None,
+    ds_keys_override=None,
+    fallback_models_override=None,
 ):
     settings = get_system_settings()
     rotation_enabled = bool(settings.get("ai_rotation_enabled", False)) and model_override is None
@@ -1908,12 +1967,18 @@ def ask_gemini_api(
     fallback_enabled = settings.get("gemini_model_fallback", True) if fallback_override is None else fallback_override
 
     clean_keys = [k.strip() for k in (keys_list or []) if isinstance(k, str) and k.strip()]
-    has_ds = bool(get_active_deepseek_keys())
-    if not clean_keys and not (is_deepseek_model(primary_model) and has_ds):
+    ds_keys = list(ds_keys_override) if ds_keys_override is not None else get_active_deepseek_keys()
+    has_ds = bool(ds_keys)
+    if not clean_keys and not has_ds:
         raise Exception("Відсутні активні API-ключі (Gemini / Gemma / DeepSeek) у налаштуваннях.")
 
     models_to_try = [primary_model]
     if fallback_enabled:
+        custom_fallbacks = fallback_models_override if isinstance(fallback_models_override, list) else (settings.get("ai_fallback_models") or [])
+        for fm in custom_fallbacks:
+            fm_res, _ = resolve_model_name(fm)
+            if fm_res and fm_res not in models_to_try:
+                models_to_try.append(fm_res)
         if rotation_enabled and rotation_models:
             for rm in rotation_models:
                 rm_res, _ = resolve_model_name(rm)
@@ -1924,7 +1989,15 @@ def ask_gemini_api(
                 models_to_try.append(fm)
 
     errors = []
+    failed_providers_401 = set()
     for idx, model_name in enumerate(models_to_try):
+        provider_kind = "deepseek" if is_deepseek_model(model_name) else "google"
+        if provider_kind in failed_providers_401:
+            continue
+        if provider_kind == "deepseek" and not has_ds:
+            continue
+        if provider_kind == "google" and not clean_keys:
+            continue
         text, err, code = _call_single_model(
             model_name=model_name,
             keys_list=clean_keys,
@@ -1935,6 +2008,7 @@ def ask_gemini_api(
             plain_text=plain_text,
             timeout=timeout,
             image_data_url=image_data_url,
+            ds_keys_override=ds_keys,
         )
         if text is not None:
             if return_meta:
@@ -1942,6 +2016,7 @@ def ask_gemini_api(
                     "model_used": model_name,
                     "primary_model": primary_model,
                     "used_fallback": idx > 0,
+                    "fallback_chain": models_to_try,
                     "rotation_enabled": rotation_enabled,
                     "migrated_from": raw_model if was_migrated else None,
                 }
@@ -1949,9 +2024,9 @@ def ask_gemini_api(
 
         errors.append(f"{model_name}: {err}")
         if code == 401:
-            break
+            failed_providers_401.add(provider_kind)
 
-    raise Exception("Не вдалося отримати відповідь від ШІ. " + " | ".join(errors[:2]))
+    raise Exception("Не вдалося отримати відповідь від ШІ. " + " | ".join(errors[:4]))
 
 
 def list_available_google_models(keys_list, timeout=15):
@@ -2270,6 +2345,17 @@ def _persist_admin_settings(data):
     fallback_enabled = bool(data.get("gemini_model_fallback", cur.get("gemini_model_fallback", True)))
     rotation_enabled = bool(data.get("ai_rotation_enabled", cur.get("ai_rotation_enabled", False)))
 
+    if "ai_fallback_models" in data and isinstance(data.get("ai_fallback_models"), list):
+        fb_models = []
+        for fm in data.get("ai_fallback_models"):
+            fm_str = str(fm or "").strip()
+            if fm_str:
+                fm_res, _ = resolve_model_name(fm_str)
+                if fm_res and fm_res not in fb_models:
+                    fb_models.append(fm_res)
+    else:
+        fb_models = cur.get("ai_fallback_models") if isinstance(cur.get("ai_fallback_models"), list) else list(DEFAULT_FALLBACK_MODELS)
+
     if "ai_rotation_models" in data and isinstance(data.get("ai_rotation_models"), list):
         rot_models = []
         for rm in data.get("ai_rotation_models"):
@@ -2303,6 +2389,7 @@ def _persist_admin_settings(data):
         "gemini_model": model_name,
         "gemini_model_raw": raw_model,
         "gemini_model_fallback": fallback_enabled,
+        "ai_fallback_models": fb_models,
         "ai_rotation_enabled": rotation_enabled,
         "ai_rotation_models": rot_models,
         "api_keys": cleaned_keys,
@@ -2333,6 +2420,7 @@ def _persist_admin_settings(data):
         "gemini_enabled": new_settings["gemini_enabled"],
         "gemini_model": new_settings["gemini_model"],
         "gemini_model_fallback": new_settings["gemini_model_fallback"],
+        "ai_fallback_models": new_settings["ai_fallback_models"],
         "ai_rotation_enabled": new_settings["ai_rotation_enabled"],
         "ai_rotation_models": new_settings["ai_rotation_models"],
         "order_skip_accept": new_settings["order_skip_accept"],
@@ -2344,6 +2432,7 @@ def _persist_admin_settings(data):
         'ok': True,
         'cafe_name': cafe_name,
         'gemini_model': model_name,
+        'ai_fallback_models': fb_models,
         'ai_rotation_enabled': rotation_enabled,
         'ai_rotation_models': rot_models,
         'order_skip_accept': new_settings['order_skip_accept'],
@@ -2902,17 +2991,22 @@ def handle_admin_list_ai_models(data):
     data = data or {}
     keys_override = data.get("api_keys")
     keys = get_active_ai_keys(keys_override) if keys_override is not None else get_active_ai_keys()
-    if not keys:
+    ds_keys = get_active_deepseek_keys(keys_override) if keys_override is not None else get_active_deepseek_keys()
+    if not keys and not ds_keys:
         socketio.emit('admin_ai_models_result', {
             'ok': False,
-            'msg': 'Спочатку додайте та активуйте API-ключ Google AI Studio (Gemini / Gemma).'
+            'msg': 'Спочатку додайте та активуйте API-ключ (Google AI Studio або DeepSeek).'
         }, room=request.sid)
         return
 
     sid = request.sid
     def _run_list():
         try:
-            models = list_available_google_models(keys, timeout=15)
+            models = list_available_google_models(keys, timeout=15) if keys else []
+            existing_ids = {m.get("id") for m in models}
+            for dm in AI_MODEL_CATALOG:
+                if is_deepseek_model(dm.get("id")) and dm.get("id") not in existing_ids:
+                    models.append(dict(dm))
             socketio.emit('admin_ai_models_result', {
                 'ok': True,
                 'models': models,
@@ -3916,7 +4010,8 @@ def handle_chat_gemini(data):
                 denied_summaries.append("Керування темами заблоковано правами AI")
                 continue
             th = str(gtp.get("theme") or "").strip().lower()
-            tgt = str(gtp.get("target") or "all").strip()
+            raw_tgt = gtp.get("target") if gtp.get("target") is not None else gtp.get("table")
+            tgt, _ = normalize_target_spec(raw_tgt)
             if th in VALID_THEMES:
                 _emit_to_target(tgt, "client_puppet_action", {"type": "theme", "payload": th})
                 action_summaries.append(f"Тему для {tgt} змінено на «{th}»")
@@ -3929,9 +4024,10 @@ def handle_chat_gemini(data):
             if not perm_theme:
                 denied_summaries.append("Мигання тем заблоковано правами AI")
                 continue
-            tgt = str(fp.get("target") or "all").strip()
-            interval_s = float(fp.get("interval_sec") or 1.0)
-            duration_s = float(fp.get("duration_sec") or 10.0)
+            raw_tgt = fp.get("target") if fp.get("target") is not None else fp.get("table")
+            tgt, _ = normalize_target_spec(raw_tgt)
+            interval_s = float(fp.get("interval_sec") or fp.get("interval") or 1.0)
+            duration_s = float(fp.get("duration_sec") or fp.get("duration") or 10.0)
             themes_list = fp.get("themes") if isinstance(fp.get("themes"), list) else None
             restore_prev = bool(fp.get("restore_previous", True))
             start_theme_flash(target=tgt, themes=themes_list, interval_sec=interval_s, duration_sec=duration_s, restore_previous=restore_prev)
@@ -3944,7 +4040,13 @@ def handle_chat_gemini(data):
             if not perm_theme:
                 denied_summaries.append("Керування темами заблоковано правами AI")
             else:
-                targets = [str(r.get("target") or "all").strip() for r in rev_tags if isinstance(r, dict)] or ["all"]
+                targets = []
+                for r in rev_tags:
+                    if isinstance(r, dict):
+                        rk, _ = normalize_target_spec(r.get("target") if r.get("target") is not None else r.get("table"))
+                        targets.append(rk)
+                if not targets:
+                    targets = ["all"]
                 for tgt in targets:
                     stop_theme_flash(tgt)
                     _emit_to_target(tgt, "client_puppet_action", {"type": "revert_theme", "payload": True})
@@ -3958,7 +4060,8 @@ def handle_chat_gemini(data):
             if not perm_reco:
                 denied_summaries.append("Рекомендації на столики заблоковано правами AI")
                 continue
-            tgt = str(rp.get("target") or "all").strip()
+            raw_tgt = rp.get("target") if rp.get("target") is not None else rp.get("table")
+            tgt, _ = normalize_target_spec(raw_tgt)
             msg_r = str(rp.get("message") or "").strip()
             dish_r = str(rp.get("dish") or "").strip()
             if not msg_r and dish_r:
@@ -4019,8 +4122,9 @@ def handle_chat_design_studio_ai(data):
     settings = get_system_settings()
     cafe_name = settings.get("cafe_name") or DEFAULT_CAFE_NAME
     keys = get_active_ai_keys()
-    if not settings.get('gemini_enabled') or not keys:
-        socketio.emit('design_studio_ai_error', {'msg': 'ШІ не увімкнено або відсутні API ключі.'}, room=request.sid)
+    ds_keys = get_active_deepseek_keys()
+    if not settings.get('gemini_enabled') or (not keys and not ds_keys):
+        socketio.emit('design_studio_ai_error', {'msg': 'ШІ не увімкнено або відсутні активні API ключі (Gemini / Gemma / DeepSeek).'}, room=request.sid)
         return
     user_msg = (data.get('message') or '').strip()
     cur_draft = data.get('draft') or {}
@@ -4028,8 +4132,8 @@ def handle_chat_design_studio_ai(data):
         return
 
     sys_inst = (
-        f"Ти — SofterX Design Architect для ресторану {cafe_name}. Ти проектуєш сучасні глобальні зміни сайту: "
-        "банери, промо-блоки, адаптивні сітки, анімації, нові віджети, CSS-теми та JS-плагіни (НЕ просто переставляєш кнопки!).\n"
+        f"Ти — SofterX Design Architect для ресторану {cafe_name}. Ти проектуєш сучасні глобальні зміни сайту та пишеш код плагінів: "
+        "банери, промо-блоки, адаптивні сітки, анімації, нові віджети, CSS-теми, JS-плагіни для адмінки та клієнтської частини (НЕ просто переставляєш кнопки!).\n"
         "Завжди відповідай коротко українською мовою і в кінці повертай ОДИН тег:\n"
         "[DESIGN_DRAFT:{\"title\":\"Назва\",\"description\":\"Що змінено\",\"html_top\":\"HTML блок над меню\",\"html_bottom\":\"HTML блок знизу\",\"custom_css\":\"CSS стилі\",\"custom_js\":\"безпечний JS плагін\"}]\n"
         "Важливо: використовуй красивий сучасний дизайн (градієнти, rounded-2xl, чітка читабельність на темній/світлій темі). "
@@ -4044,7 +4148,7 @@ def handle_chat_design_studio_ai(data):
         raw = ask_gemini_api(
             prompt, keys,
             system_instruction=sys_inst,
-            max_output_tokens=6000,
+            max_output_tokens=8192,
             temperature=0.45,
             model_override=d_model,
             plain_text=False,
@@ -4088,8 +4192,9 @@ def handle_chat_404_gemini(data):
     settings = get_system_settings()
     cafe_name = settings.get("cafe_name") or DEFAULT_CAFE_NAME
     keys = get_active_ai_keys()
+    ds_keys = get_active_deepseek_keys()
 
-    if not settings.get('ai_404_enabled', True) or not settings.get('gemini_enabled') or not keys:
+    if not settings.get('ai_404_enabled', True) or not settings.get('gemini_enabled') or (not keys and not ds_keys):
         socketio.emit('gemini_404_error', {'msg': 'Вибачте, SofterX AI зараз недоступний.'}, room=request.sid)
         return
     if not user_msg:
@@ -4805,8 +4910,19 @@ CUSTOMER_HTML = """
             setTimeout(() => el.classList.remove('ai-item-highlight'), 6500);
         }
 
+        function _normalizeClientTable(val) {
+            const s = String(val ?? '').trim().toLowerCase();
+            if (!s || s === 'all' || s === '*') return s;
+            const m = s.match(/\\d+/);
+            return m ? (m[0].replace(/^0+/, '') || '0') : s.replace(/table:|table_|столик|столу|стіл|#/g, '').trim();
+        }
+
         socket.on('client_puppet_action', (data) => {
-            const matchesTarget = (data.uuid === clientUUID || data.uuid === 'all' || (data.target_table && String(data.target_table) === String(tableId)));
+            if (!data) return;
+            const isAll = (data.uuid === 'all' && (!data.target_table || data.target_table === 'all'));
+            const isMyUuid = (data.uuid && data.uuid === clientUUID);
+            const isMyTable = (data.target_table && data.target_table !== 'all' && _normalizeClientTable(data.target_table) === _normalizeClientTable(tableId));
+            const matchesTarget = isMyUuid || isMyTable || isAll;
             if (!matchesTarget) return;
             
             if (data.type === 'theme') {
@@ -5951,44 +6067,63 @@ ADMIN_HTML = """
     {% endif %}
 
     {% if role == 'master' %}
-    <div id="content-settings" class="tab-content hidden space-y-6">
-        <h2 class="text-lg font-black text-white mb-4">Системні Налаштування</h2>
-        
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div class="admin-card p-5 rounded-2xl flex flex-col gap-4">
-                <h3 class="text-sm text-indigo-400 font-black uppercase border-b border-zinc-800 pb-2">Заклад та Налаштування SofterX AI</h3>
+    <div id="content-settings" class="tab-content hidden space-y-5">
+        <div class="sticky top-0 z-20 -mx-2 px-2 py-2.5 bg-zinc-950/90 backdrop-blur border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-3 rounded-xl">
+            <div>
+                <h2 class="text-base sm:text-lg font-black text-white flex items-center gap-2">
+                    <i class="fas fa-sliders text-indigo-400"></i> Системні Налаштування
+                </h2>
+                <p class="text-[10px] text-zinc-400">Адаптивна панель • вибір моделей зі списку • кілька резервних AI</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+                <button type="button" onclick="testAiConnection()" id="btn-test-ai" class="bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 px-3 sm:px-4 py-2 rounded-xl text-emerald-300 font-bold text-[11px] sm:text-xs transition-all flex items-center gap-1.5">
+                    <i class="fas fa-plug"></i> Перевірити AI
+                </button>
+                <button type="button" onclick="saveSystemSettings()" class="bg-indigo-600 hover:bg-indigo-500 px-3 sm:px-4 py-2 rounded-xl text-white font-bold text-[11px] sm:text-xs transition-all flex items-center gap-1.5 shadow-lg shadow-indigo-950/50">
+                    <i class="fas fa-save"></i> Зберегти конфігурацію
+                </button>
+            </div>
+        </div>
 
-                <div class="space-y-1.5 p-3 bg-zinc-900/70 border border-zinc-800 rounded-xl">
-                    <label for="setting-cafe-name" class="block text-[10px] font-bold text-zinc-400 uppercase">Назва закладу (зберігається в MongoDB)</label>
+        <div id="ai-test-status" class="hidden rounded-xl p-3 text-[11px] leading-relaxed border"></div>
+
+        {% if settings.migrated_from_model %}
+        <div class="bg-amber-500/10 border border-amber-500/30 text-amber-300 rounded-xl p-3 text-[11px] leading-relaxed">
+            <i class="fas fa-triangle-exclamation mr-1"></i>
+            Застарілу модель <strong>{{ settings.migrated_from_model }}</strong> (вимкнена Google API) автоматично замінено на <strong>{{ settings.gemini_model }}</strong>. Натисніть «Зберегти конфігурацію».
+        </div>
+        {% endif %}
+
+        <!-- РЯД 1: Заклад + Основна модель | Резервні моделі & Ротація -->
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 sm:gap-5">
+            <!-- КАРТКА 1: Заклад та Основний ШІ -->
+            <div class="admin-card p-4 sm:p-5 rounded-2xl flex flex-col gap-3.5">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+                    <h3 class="text-xs sm:text-sm text-indigo-400 font-black uppercase flex items-center gap-2"><i class="fas fa-store"></i> Заклад та Основний ШІ</h3>
+                    <button type="button" onclick="fetchAvailableModels()" id="btn-fetch-models" class="bg-zinc-800 hover:bg-zinc-700 text-indigo-300 px-2.5 py-1.5 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1">
+                        <i class="fas fa-rotate"></i> Оновити моделі з API
+                    </button>
+                </div>
+
+                <div class="space-y-1.5">
+                    <label for="setting-cafe-name" class="block text-[10px] font-bold text-zinc-400 uppercase">Назва закладу (MongoDB)</label>
                     <input type="text" id="setting-cafe-name" value="{{ cafe_name }}" placeholder="Наприклад: Nexus Cafe" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 text-zinc-200 text-xs font-bold focus:outline-none focus:border-indigo-500">
-                    <p class="text-[9px] text-zinc-500">Автоматично оновлюється у клієнтському меню, адмінці, логіні, 404 та у відповідях SofterX AI.</p>
+                    <p class="text-[9px] text-zinc-500">Автоматично оновлюється у меню, адмінці, логіні, 404 та у відповідях SofterX AI.</p>
                 </div>
-                
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                    <label class="flex items-center gap-3 cursor-pointer">
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-zinc-900/70 border border-zinc-800 rounded-xl p-3">
+                    <label class="flex items-center gap-2.5 cursor-pointer">
                         <input type="checkbox" id="setting-gemini-enabled" class="rounded bg-zinc-950 border-zinc-700 text-indigo-600 focus:ring-0 w-4 h-4" {% if settings.gemini_enabled %}checked{% endif %}>
-                        <span class="text-xs font-bold text-zinc-300">Увімкнути SofterX AI</span>
+                        <span class="text-xs font-bold text-zinc-200">Увімкнути SofterX AI</span>
                     </label>
-                    <label class="flex items-center gap-2 cursor-pointer">
+                    <label class="flex items-center gap-2.5 cursor-pointer">
                         <input type="checkbox" id="setting-gemini-autoreply" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500 focus:ring-0 w-4 h-4" {% if settings.gemini_autoreply %}checked{% endif %}>
-                        <span class="text-[10px] font-bold text-emerald-400">Авто-відповідь на відгуки</span>
+                        <span class="text-xs font-bold text-emerald-400">Авто-відповідь на відгуки</span>
                     </label>
                 </div>
 
-                {% if settings.migrated_from_model %}
-                <div class="bg-amber-500/10 border border-amber-500/30 text-amber-300 rounded-xl p-2.5 text-[10px] leading-relaxed">
-                    <i class="fas fa-triangle-exclamation mr-1"></i>
-                    Застарілу модель <strong>{{ settings.migrated_from_model }}</strong> (вимкнена Google API) автоматично замінено на <strong>{{ settings.gemini_model }}</strong>. Натисніть «Зберегти конфігурацію».
-                </div>
-                {% endif %}
-
-                <div class="space-y-2 p-3 bg-zinc-900/70 border border-zinc-800 rounded-xl">
-                    <div class="flex items-center justify-between gap-2">
-                        <label for="setting-gemini-model" class="block text-[10px] font-bold text-zinc-400 uppercase">Активна Модель (Gemma 4 / Gemini)</label>
-                        <button type="button" onclick="fetchAvailableModels()" id="btn-fetch-models" class="bg-zinc-800 hover:bg-zinc-700 text-indigo-300 px-2 py-1 rounded-lg text-[9px] font-bold transition-all flex items-center gap-1">
-                            <i class="fas fa-rotate"></i> Оновити з API
-                        </button>
-                    </div>
+                <div class="space-y-1.5">
+                    <label for="setting-gemini-model" class="block text-[10px] font-bold text-zinc-400 uppercase">Основна модель AI</label>
                     <select id="setting-gemini-model" onchange="toggleCustomModelInput()" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 text-zinc-200 text-xs focus:outline-none focus:border-indigo-500">
                         <optgroup label="Gemma 4 (Google AI Studio — Open)">
                             <option value="gemma-4-26b-a4b-it" {% if settings.gemini_model == 'gemma-4-26b-a4b-it' or not settings.gemini_model %}selected{% endif %}>Gemma 4 26B A4B (Швидка, рекомендована)</option>
@@ -6004,7 +6139,10 @@ ADMIN_HTML = """
                             <option value="gemini-4-neon" {% if settings.gemini_model == 'gemini-4-neon' %}selected{% endif %}>Gemini 4 Neon (Топовий швидкий)</option>
                             <option value="gemini-4-carbon" {% if settings.gemini_model == 'gemini-4-carbon' %}selected{% endif %}>Gemini 4 Carbon (Найпотужніший)</option>
                         </optgroup>
-                        <optgroup label="DeepSeek (Дешеве API, чудово для редагування)">
+                        <optgroup label="DeepSeek (V4 для коду/плагінів, V3/R1)">
+                            <option value="deepseek-v4" {% if settings.gemini_model == 'deepseek-v4' %}selected{% endif %}>DeepSeek V4 (Потужна для коду та плагінів)</option>
+                            <option value="deepseek-v4-pro" {% if settings.gemini_model == 'deepseek-v4-pro' %}selected{% endif %}>DeepSeek V4 Pro (Максимальна для коду/архітектури)</option>
+                            <option value="deepseek-coder" {% if settings.gemini_model == 'deepseek-coder' %}selected{% endif %}>DeepSeek Coder (Спеціалізована для плагінів/JS/CSS)</option>
                             <option value="deepseek-chat" {% if settings.gemini_model == 'deepseek-chat' %}selected{% endif %}>DeepSeek Chat (V3 — дуже дешева, швидка)</option>
                             <option value="deepseek-reasoner" {% if settings.gemini_model == 'deepseek-reasoner' %}selected{% endif %}>DeepSeek Reasoner (R1 — міркування)</option>
                         </optgroup>
@@ -6013,158 +6151,212 @@ ADMIN_HTML = """
                         </optgroup>
                         <option value="custom">Власний Model ID...</option>
                     </select>
-                    <input type="text" id="setting-gemini-custom-model" placeholder="Наприклад: gemma-4-26b-a4b-it" class="hidden w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-zinc-200 text-xs focus:outline-none focus:border-indigo-500">
-                    <label class="flex items-center gap-2 cursor-pointer pt-1">
-                        <input type="checkbox" id="setting-gemini-fallback" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500 focus:ring-0 w-3.5 h-3.5" {% if settings.gemini_model_fallback != False %}checked{% endif %}>
-                        <span class="text-[10px] text-zinc-400">Авто-резерв (перемикати на іншу модель Gemma 4 / Gemini при збої або ліміті)</span>
-                    </label>
-                    <div class="pt-2 mt-2 border-t border-zinc-800 space-y-2">
-                        <label class="flex items-center gap-2 cursor-pointer">
-                            <input type="checkbox" id="setting-ai-rotation-enabled" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500 focus:ring-0 w-3.5 h-3.5" {% if settings.ai_rotation_enabled %}checked{% endif %}>
-                            <span class="text-[10px] font-bold text-emerald-400">Чергувати моделі (наприклад: Flash → Gemma → Flash...)</span>
-                        </label>
-                        <input type="text" id="setting-ai-rotation-models" value="{{ (settings.ai_rotation_models or ['gemini-3.5-flash-lite', 'gemma-4-26b-a4b-it']) | join(', ') }}" placeholder="gemini-3.5-flash-lite, gemma-4-26b-a4b-it" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-zinc-200 text-[10px] focus:outline-none focus:border-emerald-500">
-                        <p class="text-[9px] text-zinc-500">Вкажіть моделі через кому. Кожен наступний запит автоматично піде на наступну модель зі списку.</p>
-                    </div>
-                </div>
-                
-                <div class="space-y-2 mb-1 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
-                    <span class="text-[9px] font-black uppercase tracking-widest text-zinc-500 block mb-1">Доступ до даних (Контекст ШІ)</span>
-                    <div class="grid grid-cols-2 gap-2">
-                        <label class="flex items-center gap-2 text-[10px] text-zinc-300"><input type="checkbox" id="gemini-acc-menu" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_menu %}checked{% endif %}> Меню та продажі</label>
-                        <label class="flex items-center gap-2 text-[10px] text-zinc-300"><input type="checkbox" id="gemini-acc-orders" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_orders %}checked{% endif %}> Активні замовлення</label>
-                        <label class="flex items-center gap-2 text-[10px] text-zinc-300"><input type="checkbox" id="gemini-acc-reviews" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_reviews %}checked{% endif %}> Відгуки клієнтів</label>
-                        <label class="flex items-center gap-2 text-[10px] text-zinc-300"><input type="checkbox" id="gemini-acc-archive" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_archive %}checked{% endif %}> Архів (останні 50)</label>
-                    </div>
+                    <input type="text" id="setting-gemini-custom-model" placeholder="Наприклад: deepseek-v4 або gemma-4-26b-a4b-it" class="hidden w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-zinc-200 text-xs focus:outline-none focus:border-indigo-500">
                 </div>
 
-                <div class="space-y-2 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
-                    <span class="text-[9px] font-black uppercase tracking-widest text-amber-400 block mb-1">Статуси замовлень (процес кухні)</span>
-                    <label class="flex items-center gap-2.5 text-[11px] text-zinc-200 cursor-pointer">
-                        <input type="checkbox" id="setting-order-skip-accept" class="rounded bg-zinc-950 border-zinc-700 text-amber-500 w-4 h-4" {% if settings.order_skip_accept %}checked{% endif %}>
-                        <span>Пропускати приймання (нові замовлення одразу переходять у «Готуються»)</span>
-                    </label>
-                    <label class="flex items-center gap-2.5 text-[11px] text-zinc-200 cursor-pointer">
-                        <input type="checkbox" id="setting-order-skip-payment" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500 w-4 h-4" {% if settings.order_skip_payment %}checked{% endif %}>
-                        <span>Пропускати оплату (не показувати етап оплати у статусі гостя)</span>
-                    </label>
-                </div>
-
-                <div class="space-y-2 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
-                    <span class="text-[9px] font-black uppercase tracking-widest text-indigo-400 block mb-1">Права AI-асистента (що AI може робити)</span>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[10px] text-zinc-300">
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-menu_edit" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_menu_edit != False %}checked{% endif %}> Редагувати страви</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-menu_availability" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_menu_availability != False %}checked{% endif %}> Змінювати наявність</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-menu_add" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_menu_add != False %}checked{% endif %}> Додавати страви</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-menu_delete" class="rounded bg-zinc-950 border-zinc-700 text-red-500" {% if settings.ai_perm_menu_delete %}checked{% endif %}> Видаляти страви</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-order_status" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_order_status != False %}checked{% endif %}> Змінювати статуси замовлень</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-directives" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_directives != False %}checked{% endif %}> Керувати інструкціями AI</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-cafe_name" class="rounded bg-zinc-950 border-zinc-700 text-amber-500" {% if settings.ai_perm_cafe_name %}checked{% endif %}> Змінювати назву закладу</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-image_search" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500" {% if settings.ai_perm_image_search != False %}checked{% endif %}> Пошук фото в інеті</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-image_gen" class="rounded bg-zinc-950 border-zinc-700 text-pink-500" {% if settings.ai_perm_image_gen %}checked{% endif %}> Генерація фото (AI)</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-design_studio" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_design_studio != False %}checked{% endif %}> Design Studio / плагіни</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-timers" class="rounded bg-zinc-950 border-zinc-700 text-cyan-500" {% if settings.ai_perm_timers != False %}checked{% endif %}> Таймери (MongoDB)</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-theme_control" class="rounded bg-zinc-950 border-zinc-700 text-purple-500" {% if settings.ai_perm_theme_control != False %}checked{% endif %}> Керування темами / мигання</label>
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="ai-perm-recommendations" class="rounded bg-zinc-950 border-zinc-700 text-amber-500" {% if settings.ai_perm_recommendations != False %}checked{% endif %}> Рекомендації на столики</label>
+                <!-- Контекст ШІ -->
+                <div class="space-y-2 p-3 bg-zinc-900/70 border border-zinc-800 rounded-xl mt-auto">
+                    <span class="text-[9px] font-black uppercase tracking-widest text-zinc-400 block">Доступ до даних (Контекст ШІ)</span>
+                    <div class="grid grid-cols-2 gap-2 text-[11px] text-zinc-300">
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="gemini-acc-menu" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_menu %}checked{% endif %}> Меню та продажі</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="gemini-acc-orders" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_orders %}checked{% endif %}> Активні замовлення</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="gemini-acc-reviews" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_reviews %}checked{% endif %}> Відгуки клієнтів</label>
+                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" id="gemini-acc-archive" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.gemini_access_archive %}checked{% endif %}> Архів (останні 50)</label>
                     </div>
-                </div>
-
-                <!-- ГЕНЕРАЦІЯ ЗОБРАЖЕНЬ: NANO BANANA / CLOUDFLARE / NVIDIA / POLLINATIONS -->
-                <div class="space-y-2.5 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
-                    <div class="flex items-center justify-between gap-2">
-                        <span class="text-[9px] font-black uppercase tracking-widest text-pink-400"><i class="fas fa-wand-magic-sparkles mr-1"></i> Генерація зображень (Токени &amp; Моделі)</span>
-                        <label class="flex items-center gap-1.5 text-[10px] text-zinc-200 cursor-pointer">
-                            <input type="checkbox" id="setting-image-gen-enabled" class="rounded bg-zinc-950 border-zinc-700 text-pink-500" {% if settings.image_gen_enabled %}checked{% endif %}> Дозволити
-                        </label>
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <div>
-                            <label class="block text-[9px] font-bold text-zinc-500 uppercase mb-1">Активний провайдер</label>
-                            <select id="setting-image-gen-provider" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[11px] text-zinc-200">
-                                <option value="nano_banana" {% if settings.image_gen_provider == 'nano_banana' or not settings.image_gen_provider %}selected{% endif %}>Nano Banana (Google)</option>
-                                <option value="cloudflare" {% if settings.image_gen_provider == 'cloudflare' %}selected{% endif %}>Cloudflare Workers AI (FLUX / SDXL)</option>
-                                <option value="nvidia" {% if settings.image_gen_provider == 'nvidia' %}selected{% endif %}>NVIDIA NIM (FLUX / SD)</option>
-                                <option value="pollinations" {% if settings.image_gen_provider == 'pollinations' %}selected{% endif %}>Pollinations.ai (SANA / Flux)</option>
-                            </select>
-                        </div>
-                        <div>
-                            <label class="block text-[9px] font-bold text-zinc-500 uppercase mb-1">Модель Nano Banana</label>
-                            <select id="setting-nano-banana-model" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[11px] text-zinc-200">
-                                <option value="gemini-2.5-flash-image" {% if settings.nano_banana_model == 'gemini-2.5-flash-image' or not settings.nano_banana_model %}selected{% endif %}>Nano Banana (gemini-2.5-flash-image)</option>
-                                <option value="gemini-3.1-flash-image-preview" {% if settings.nano_banana_model == 'gemini-3.1-flash-image-preview' %}selected{% endif %}>Nano Banana 2 (3.1-flash-image-preview)</option>
-                                <option value="gemini-3-pro-image-preview" {% if settings.nano_banana_model == 'gemini-3-pro-image-preview' %}selected{% endif %}>Nano Banana Pro (3-pro-image-preview)</option>
-                                <option value="imagen-3.0-generate-002" {% if settings.nano_banana_model == 'imagen-3.0-generate-002' %}selected{% endif %}>Imagen 3 (imagen-3.0-generate-002)</option>
-                            </select>
-                        </div>
-                    </div>
-                    <input type="password" id="setting-nano-banana-token" value="{{ settings.nano_banana_token or '' }}" placeholder="Токен Nano Banana (якщо порожньо — береться Gemini ключ)" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input type="text" id="setting-cf-account-id" value="{{ settings.cf_account_id or '' }}" placeholder="Cloudflare Account ID" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                        <input type="password" id="setting-cf-api-token" value="{{ settings.cf_api_token or '' }}" placeholder="Cloudflare API Token (FLUX.1 / FLUX.2 / SDXL)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input type="text" id="setting-cf-image-model" value="{{ settings.cf_image_model or '@cf/black-forest-labs/flux-1-schnell' }}" placeholder="Cloudflare model" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                        <input type="password" id="setting-nvidia-api-key" value="{{ settings.nvidia_api_key or '' }}" placeholder="NVIDIA NIM API Key (FLUX.1-schnell / SD)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input type="text" id="setting-nvidia-image-model" value="{{ settings.nvidia_image_model or 'black-forest-labs/flux.1-schnell' }}" placeholder="NVIDIA model" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                        <input type="password" id="setting-pollinations-api-key" value="{{ settings.pollinations_api_key or '' }}" placeholder="Pollinations.ai Token (необов'язково)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                    </div>
-                </div>
-
-                <!-- ОКРЕМІ AI ПРОФІЛІ: АДМІН / КЛІЄНТ / 404 / DESIGN STUDIO -->
-                <div class="space-y-2 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
-                    <div class="flex items-center justify-between gap-2">
-                        <span class="text-[9px] font-black uppercase tracking-widest text-cyan-400"><i class="fas fa-users-gear mr-1"></i> Окремі AI-асистенти (Адмін / Клієнт / 404 / Design)</span>
-                        <label class="flex items-center gap-1.5 text-[10px] text-zinc-300 cursor-pointer">
-                            <input type="checkbox" id="setting-ai-404-enabled" class="rounded bg-zinc-950 border-zinc-700 text-cyan-500" {% if settings.ai_404_enabled != False %}checked{% endif %}> 404 AI
-                        </label>
-                    </div>
-                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input type="text" id="setting-ai-admin-model" value="{{ settings.ai_admin_model or '' }}" placeholder="Модель Адмін AI (порожньо = основна)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                        <input type="text" id="setting-ai-client-model" value="{{ settings.ai_client_model or '' }}" placeholder="Модель Клієнт AI (порожньо = основна)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                        <input type="text" id="setting-ai-404-model" value="{{ settings.ai_404_model or '' }}" placeholder="Модель 404 AI (порожньо = основна)" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                        <input type="text" id="setting-ai-design-model" value="{{ settings.ai_design_model or '' }}" placeholder="Модель Design Studio AI" class="bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                    </div>
-                    <textarea id="setting-ai-client-prompt" rows="2" placeholder="Додаткова інструкція для Клієнтського AI (необов'язково)" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200 resize-none">{{ settings.ai_client_prompt or '' }}</textarea>
-                    <textarea id="setting-ai-404-prompt" rows="2" placeholder="Додаткова інструкція для 404 AI (необов'язково)" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200 resize-none">{{ settings.ai_404_prompt or '' }}</textarea>
-                </div>
-
-                <!-- ЗАПАСНА БАЗА MONGODB -->
-                <div class="space-y-2 p-3 bg-zinc-900 border border-zinc-800 rounded-xl">
-                    <span class="text-[9px] font-black uppercase tracking-widest text-emerald-400 block"><i class="fas fa-database mr-1"></i> Запасна база MongoDB (Резерв)</span>
-                    <input type="password" id="setting-backup-mongo-uri" value="{{ settings.backup_mongo_uri or '' }}" placeholder="mongodb+srv://user:pass@cluster.../backup_db" class="w-full bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                    <div class="flex flex-wrap gap-2 items-center">
-                        <input type="text" id="setting-backup-mongo-db" value="{{ settings.backup_mongo_db or 'cafe_db_backup' }}" placeholder="Назва запасної БД" class="flex-1 bg-zinc-950 border border-zinc-800 rounded-lg p-2 text-[10px] text-zinc-200">
-                        <button type="button" onclick="testBackupMongo()" class="bg-zinc-800 hover:bg-zinc-700 text-emerald-300 px-3 py-2 rounded-lg text-[10px] font-bold">Тест</button>
-                        <button type="button" onclick="syncBackupMongo()" class="bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 px-3 py-2 rounded-lg text-[10px] font-bold">Синхронізувати</button>
-                    </div>
-                    <div id="backup-mongo-status" class="text-[9px] text-zinc-400">{% if settings.backup_mongo_last_sync %}Остання синхр.: {{ settings.backup_mongo_last_sync }} — {{ settings.backup_mongo_last_status }}{% else %}Ще не синхронізовано{% endif %}</div>
-                </div>
-                
-                <div class="border border-zinc-800 rounded-xl overflow-hidden bg-zinc-950/50">
-                    <div class="bg-zinc-900 border-b border-zinc-800 p-2 flex justify-between items-center">
-                        <span class="text-[10px] font-bold text-zinc-400 uppercase">API Ключі (Fallback-масив)</span>
-                        <button type="button" onclick="addApiKeyRow()" class="bg-indigo-600/20 text-indigo-400 hover:bg-indigo-600/40 px-2 py-1 rounded text-[10px] font-bold transition-all">+ Додати ключ</button>
-                    </div>
-                    <div id="api-keys-container" class="p-2 space-y-2 max-h-[160px] overflow-y-auto hide-scroll">
-                    </div>
-                    <div class="px-3 py-1.5 bg-zinc-900/50 border-t border-zinc-800/80 text-[9px] text-zinc-500">
-                        Офіційні ключі Google AI Studio (старі <code class="text-zinc-400">AIza...</code> та нові <code class="text-zinc-400">AQ. ...</code>) працюють і для <strong>Gemma 4</strong>, і для <strong>Gemini</strong>.
-                    </div>
-                </div>
-
-                <div id="ai-test-status" class="hidden rounded-xl p-2.5 text-[10px] leading-relaxed border"></div>
-                
-                <div class="flex flex-wrap gap-2 mt-auto">
-                    <button type="button" onclick="saveSystemSettings()" class="bg-indigo-600 hover:bg-indigo-500 px-4 py-3 rounded-xl text-white font-bold text-xs transition-all">Зберегти конфігурацію</button>
-                    <button type="button" onclick="testAiConnection()" id="btn-test-ai" class="bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 px-4 py-3 rounded-xl text-emerald-300 font-bold text-xs transition-all flex items-center gap-1.5">
-                        <i class="fas fa-plug"></i> Перевірити AI
-                    </button>
                 </div>
             </div>
 
-            <div class="admin-card p-5 rounded-2xl">
+            <!-- КАРТКА 2: Кілька резервних моделей (Fallback) та Ротація -->
+            <div class="admin-card p-4 sm:p-5 rounded-2xl flex flex-col gap-4">
+                <div class="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+                    <h3 class="text-xs sm:text-sm text-amber-400 font-black uppercase flex items-center gap-2"><i class="fas fa-shield-halved"></i> Резервні моделі &amp; Ротація</h3>
+                    <span class="text-[9px] text-zinc-400 bg-zinc-900 border border-zinc-800 px-2 py-0.5 rounded-full">Без ручного вводу</span>
+                </div>
+
+                <!-- MULTI-FALLBACK BUILDER -->
+                <div class="space-y-2.5 p-3 bg-zinc-900/70 border border-zinc-800 rounded-xl">
+                    <label class="flex items-center gap-2.5 cursor-pointer">
+                        <input type="checkbox" id="setting-gemini-fallback" class="rounded bg-zinc-950 border-zinc-700 text-amber-500 focus:ring-0 w-4 h-4" {% if settings.gemini_model_fallback != False %}checked{% endif %}>
+                        <span class="text-[11px] font-bold text-amber-300">Авто-резерв (кілька запасних моделей по черзі)</span>
+                    </label>
+                    <p class="text-[9px] text-zinc-500 leading-snug">Якщо основна модель не відповідає або закінчився ліміт, система автоматично спробує резервні #1, #2, #3… (підтримується змішування Google + DeepSeek!).</p>
+
+                    <div id="fallback-models-list" class="space-y-1.5 max-h-[170px] overflow-y-auto pr-0.5"></div>
+
+                    <div class="flex flex-col sm:flex-row gap-2 pt-1">
+                        <select id="fallback-model-picker" class="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[11px] text-zinc-200 focus:outline-none focus:border-amber-500"></select>
+                        <button type="button" onclick="addFallbackModel()" class="bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-300 px-3 py-2 rounded-xl text-[11px] font-bold whitespace-nowrap transition-all">
+                            <i class="fas fa-plus mr-1"></i> Додати резерв
+                        </button>
+                    </div>
+                </div>
+
+                <!-- ROTATION BUILDER -->
+                <div class="space-y-2.5 p-3 bg-zinc-900/70 border border-zinc-800 rounded-xl">
+                    <label class="flex items-center gap-2.5 cursor-pointer">
+                        <input type="checkbox" id="setting-ai-rotation-enabled" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500 focus:ring-0 w-4 h-4" {% if settings.ai_rotation_enabled %}checked{% endif %}>
+                        <span class="text-[11px] font-bold text-emerald-400">Чергувати моделі по колу (Ротація)</span>
+                    </label>
+
+                    <div id="rotation-models-list" class="flex flex-wrap gap-1.5"></div>
+
+                    <div class="flex flex-col sm:flex-row gap-2 pt-1">
+                        <select id="rotation-model-picker" class="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[11px] text-zinc-200 focus:outline-none focus:border-emerald-500"></select>
+                        <button type="button" onclick="addRotationModel()" class="bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 px-3 py-2 rounded-xl text-[11px] font-bold whitespace-nowrap transition-all">
+                            <i class="fas fa-plus mr-1"></i> Додати в ротацію
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- РЯД 2: Окремі AI-асистенти (ВИБІР ЗІ СПИСКУ) + API Ключі -->
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 sm:gap-5">
+            <!-- КАРТКА 3: Окремі AI-профілі -->
+            <div class="admin-card p-4 sm:p-5 rounded-2xl flex flex-col gap-3.5">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+                    <h3 class="text-xs sm:text-sm text-cyan-400 font-black uppercase flex items-center gap-2"><i class="fas fa-users-gear"></i> Моделі для кожного AI (зі списку)</h3>
+                    <label class="flex items-center gap-1.5 text-[10px] text-zinc-300 cursor-pointer">
+                        <input type="checkbox" id="setting-ai-404-enabled" class="rounded bg-zinc-950 border-zinc-700 text-cyan-500" {% if settings.ai_404_enabled != False %}checked{% endif %}> 404 AI увімкн.
+                    </label>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div class="space-y-1">
+                        <label for="setting-ai-admin-model" class="block text-[10px] font-bold text-zinc-400 uppercase"><i class="fas fa-user-shield text-indigo-400 mr-1"></i> Адмін AI</label>
+                        <select id="setting-ai-admin-model" data-saved-model="{{ settings.ai_admin_model or '' }}" class="ai-profile-model-select w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[11px] text-zinc-200 focus:outline-none focus:border-cyan-500"></select>
+                    </div>
+                    <div class="space-y-1">
+                        <label for="setting-ai-client-model" class="block text-[10px] font-bold text-zinc-400 uppercase"><i class="fas fa-utensils text-emerald-400 mr-1"></i> Клієнт AI</label>
+                        <select id="setting-ai-client-model" data-saved-model="{{ settings.ai_client_model or '' }}" class="ai-profile-model-select w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[11px] text-zinc-200 focus:outline-none focus:border-cyan-500"></select>
+                    </div>
+                    <div class="space-y-1">
+                        <label for="setting-ai-404-model" class="block text-[10px] font-bold text-zinc-400 uppercase"><i class="fas fa-compass text-amber-400 mr-1"></i> 404 AI (Хостес)</label>
+                        <select id="setting-ai-404-model" data-saved-model="{{ settings.ai_404_model or '' }}" class="ai-profile-model-select w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[11px] text-zinc-200 focus:outline-none focus:border-cyan-500"></select>
+                    </div>
+                    <div class="space-y-1">
+                        <label for="setting-ai-design-model" class="block text-[10px] font-bold text-zinc-400 uppercase"><i class="fas fa-code text-purple-400 mr-1"></i> Design / Плагіни (DeepSeek V4)</label>
+                        <select id="setting-ai-design-model" data-saved-model="{{ settings.ai_design_model or '' }}" class="ai-profile-model-select w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[11px] text-zinc-200 focus:outline-none focus:border-purple-500"></select>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <textarea id="setting-ai-client-prompt" rows="2" placeholder="Додаткова інструкція для Клієнтського AI (необов'язково)" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200 resize-y focus:outline-none focus:border-cyan-500">{{ settings.ai_client_prompt or '' }}</textarea>
+                    <textarea id="setting-ai-404-prompt" rows="2" placeholder="Додаткова інструкція для 404 AI (необов'язково)" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200 resize-y focus:outline-none focus:border-cyan-500">{{ settings.ai_404_prompt or '' }}</textarea>
+                </div>
+            </div>
+
+            <!-- КАРТКА 4: API Ключі -->
+            <div class="admin-card p-4 sm:p-5 rounded-2xl flex flex-col gap-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+                    <h3 class="text-xs sm:text-sm text-indigo-400 font-black uppercase flex items-center gap-2"><i class="fas fa-key"></i> API Ключі (Fallback-масив)</h3>
+                    <button type="button" onclick="addApiKeyRow()" class="bg-indigo-600/20 text-indigo-300 hover:bg-indigo-600/40 border border-indigo-500/30 px-2.5 py-1.5 rounded-lg text-[10px] font-bold transition-all">+ Додати ключ</button>
+                </div>
+                <div id="api-keys-container" class="space-y-2 max-h-[210px] overflow-y-auto pr-1"></div>
+                <div class="px-3 py-2 bg-zinc-900/60 border border-zinc-800/80 rounded-xl text-[9.5px] text-zinc-400 leading-relaxed mt-auto">
+                    Ключі <strong class="text-zinc-200">Google AI Studio</strong> (<code class="text-zinc-300">AIza...</code>, <code class="text-zinc-300">AQ. ...</code>) працюють для <strong>Gemma 4</strong> та <strong>Gemini</strong>. Ключі <strong class="text-zinc-200">DeepSeek</strong> (<code class="text-zinc-300">sk-...</code>) працюють для <strong>DeepSeek V4 / V4 Pro / Coder / V3 / R1</strong> (ідеально для плагінів!).
+                </div>
+            </div>
+        </div>
+
+        <!-- РЯД 3: Права AI + Процес кухні & Додаткові інтеграції -->
+        <div class="grid grid-cols-1 xl:grid-cols-2 gap-4 sm:gap-5">
+            <!-- КАРТКА 5: Права AI & Статуси замовлень -->
+            <div class="admin-card p-4 sm:p-5 rounded-2xl space-y-4">
+                <h3 class="text-xs sm:text-sm text-indigo-400 font-black uppercase border-b border-zinc-800 pb-2.5 flex items-center gap-2"><i class="fas fa-lock"></i> Права AI та Процес Кухні</h3>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-zinc-300">
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-menu_edit" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_menu_edit != False %}checked{% endif %}> Редагувати страви</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-menu_availability" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_menu_availability != False %}checked{% endif %}> Змінювати наявність</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-menu_add" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_menu_add != False %}checked{% endif %}> Додавати страви</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-menu_delete" class="rounded bg-zinc-950 border-zinc-700 text-red-500" {% if settings.ai_perm_menu_delete %}checked{% endif %}> Видаляти страви</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-order_status" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_order_status != False %}checked{% endif %}> Змінювати статуси замовлень</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-directives" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_directives != False %}checked{% endif %}> Керувати інструкціями AI</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-cafe_name" class="rounded bg-zinc-950 border-zinc-700 text-amber-500" {% if settings.ai_perm_cafe_name %}checked{% endif %}> Змінювати назву закладу</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-image_search" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500" {% if settings.ai_perm_image_search != False %}checked{% endif %}> Пошук фото в інеті</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-image_gen" class="rounded bg-zinc-950 border-zinc-700 text-pink-500" {% if settings.ai_perm_image_gen %}checked{% endif %}> Генерація фото (AI)</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-design_studio" class="rounded bg-zinc-950 border-zinc-700 text-indigo-500" {% if settings.ai_perm_design_studio != False %}checked{% endif %}> Design Studio / плагіни</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-timers" class="rounded bg-zinc-950 border-zinc-700 text-cyan-500" {% if settings.ai_perm_timers != False %}checked{% endif %}> Таймери (MongoDB)</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-theme_control" class="rounded bg-zinc-950 border-zinc-700 text-purple-500" {% if settings.ai_perm_theme_control != False %}checked{% endif %}> Керування темами / мигання</label>
+                    <label class="flex items-center gap-2 cursor-pointer p-1.5 rounded-lg hover:bg-zinc-900/60"><input type="checkbox" id="ai-perm-recommendations" class="rounded bg-zinc-950 border-zinc-700 text-amber-500" {% if settings.ai_perm_recommendations != False %}checked{% endif %}> Рекомендації на столики</label>
+                </div>
+
+                <div class="pt-3 border-t border-zinc-800 space-y-2">
+                    <span class="text-[9px] font-black uppercase tracking-widest text-amber-400 block">Статуси замовлень (процес кухні)</span>
+                    <label class="flex items-center gap-2.5 text-[11px] text-zinc-200 cursor-pointer">
+                        <input type="checkbox" id="setting-order-skip-accept" class="rounded bg-zinc-950 border-zinc-700 text-amber-500 w-4 h-4" {% if settings.order_skip_accept %}checked{% endif %}>
+                        <span>Пропускати приймання (одразу в «Готуються»)</span>
+                    </label>
+                    <label class="flex items-center gap-2.5 text-[11px] text-zinc-200 cursor-pointer">
+                        <input type="checkbox" id="setting-order-skip-payment" class="rounded bg-zinc-950 border-zinc-700 text-emerald-500 w-4 h-4" {% if settings.order_skip_payment %}checked{% endif %}>
+                        <span>Пропускати оплату (приховати етап оплати)</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- КОЛОНКА 6: Генерація зображень (згортаєма) + Запасна MongoDB -->
+            <div class="space-y-4 sm:space-y-5">
+                <details class="admin-card rounded-2xl overflow-hidden group" {% if settings.image_gen_enabled %}open{% endif %}>
+                    <summary class="p-4 sm:p-5 cursor-pointer flex items-center justify-between gap-2 select-none hover:bg-zinc-900/40">
+                        <span class="text-xs sm:text-sm font-black uppercase text-pink-400 flex items-center gap-2"><i class="fas fa-wand-magic-sparkles"></i> Генерація зображень (Токени &amp; Моделі)</span>
+                        <span class="text-[10px] text-zinc-400 group-open:rotate-180 transition-transform"><i class="fas fa-chevron-down"></i></span>
+                    </summary>
+                    <div class="px-4 sm:px-5 pb-4 sm:pb-5 space-y-2.5 border-t border-zinc-800/80 pt-3">
+                        <label class="flex items-center gap-2 text-[11px] text-zinc-200 cursor-pointer font-bold">
+                            <input type="checkbox" id="setting-image-gen-enabled" class="rounded bg-zinc-950 border-zinc-700 text-pink-500 w-4 h-4" {% if settings.image_gen_enabled %}checked{% endif %}> Дозволити генерацію зображень
+                        </label>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                                <label class="block text-[9px] font-bold text-zinc-500 uppercase mb-1">Активний провайдер</label>
+                                <select id="setting-image-gen-provider" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[11px] text-zinc-200">
+                                    <option value="nano_banana" {% if settings.image_gen_provider == 'nano_banana' or not settings.image_gen_provider %}selected{% endif %}>Nano Banana (Google)</option>
+                                    <option value="cloudflare" {% if settings.image_gen_provider == 'cloudflare' %}selected{% endif %}>Cloudflare Workers AI (FLUX / SDXL)</option>
+                                    <option value="nvidia" {% if settings.image_gen_provider == 'nvidia' %}selected{% endif %}>NVIDIA NIM (FLUX / SD)</option>
+                                    <option value="pollinations" {% if settings.image_gen_provider == 'pollinations' %}selected{% endif %}>Pollinations.ai (SANA / Flux)</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-[9px] font-bold text-zinc-500 uppercase mb-1">Модель Nano Banana</label>
+                                <select id="setting-nano-banana-model" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[11px] text-zinc-200">
+                                    <option value="gemini-2.5-flash-image" {% if settings.nano_banana_model == 'gemini-2.5-flash-image' or not settings.nano_banana_model %}selected{% endif %}>Nano Banana (gemini-2.5-flash-image)</option>
+                                    <option value="gemini-3.1-flash-image-preview" {% if settings.nano_banana_model == 'gemini-3.1-flash-image-preview' %}selected{% endif %}>Nano Banana 2 (3.1-flash-image-preview)</option>
+                                    <option value="gemini-3-pro-image-preview" {% if settings.nano_banana_model == 'gemini-3-pro-image-preview' %}selected{% endif %}>Nano Banana Pro (3-pro-image-preview)</option>
+                                    <option value="imagen-3.0-generate-002" {% if settings.nano_banana_model == 'imagen-3.0-generate-002' %}selected{% endif %}>Imagen 3 (imagen-3.0-generate-002)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <input type="password" id="setting-nano-banana-token" value="{{ settings.nano_banana_token or '' }}" placeholder="Токен Nano Banana (порожньо = Gemini ключ)" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input type="text" id="setting-cf-account-id" value="{{ settings.cf_account_id or '' }}" placeholder="Cloudflare Account ID" class="bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                            <input type="password" id="setting-cf-api-token" value="{{ settings.cf_api_token or '' }}" placeholder="Cloudflare API Token" class="bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input type="text" id="setting-cf-image-model" value="{{ settings.cf_image_model or '@cf/black-forest-labs/flux-1-schnell' }}" placeholder="Cloudflare model" class="bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                            <input type="password" id="setting-nvidia-api-key" value="{{ settings.nvidia_api_key or '' }}" placeholder="NVIDIA NIM API Key" class="bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input type="text" id="setting-nvidia-image-model" value="{{ settings.nvidia_image_model or 'black-forest-labs/flux.1-schnell' }}" placeholder="NVIDIA model" class="bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                            <input type="password" id="setting-pollinations-api-key" value="{{ settings.pollinations_api_key or '' }}" placeholder="Pollinations.ai Token (необов'язково)" class="bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                        </div>
+                    </div>
+                </details>
+
+                <div class="admin-card p-4 sm:p-5 rounded-2xl space-y-2.5">
+                    <h3 class="text-xs sm:text-sm font-black uppercase text-emerald-400 border-b border-zinc-800 pb-2 flex items-center gap-2"><i class="fas fa-database"></i> Запасна база MongoDB</h3>
+                    <input type="password" id="setting-backup-mongo-uri" value="{{ settings.backup_mongo_uri or '' }}" placeholder="mongodb+srv://user:pass@cluster.../backup_db" class="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                    <div class="flex flex-wrap gap-2 items-center">
+                        <input type="text" id="setting-backup-mongo-db" value="{{ settings.backup_mongo_db or 'cafe_db_backup' }}" placeholder="Назва запасної БД" class="flex-1 min-w-[140px] bg-zinc-950 border border-zinc-800 rounded-xl p-2 text-[10px] text-zinc-200">
+                        <button type="button" onclick="testBackupMongo()" class="bg-zinc-800 hover:bg-zinc-700 text-emerald-300 px-3 py-2 rounded-xl text-[10px] font-bold">Тест</button>
+                        <button type="button" onclick="syncBackupMongo()" class="bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 px-3 py-2 rounded-xl text-[10px] font-bold">Синхронізувати</button>
+                    </div>
+                    <div id="backup-mongo-status" class="text-[9.5px] text-zinc-400">{% if settings.backup_mongo_last_sync %}Остання синхр.: {{ settings.backup_mongo_last_sync }} — {{ settings.backup_mongo_last_status }}{% else %}Ще не синхронізовано{% endif %}</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- РЯД 4: Керування Користувачами (на всю ширину, адаптивно) -->
+        <div class="grid grid-cols-1 gap-4 sm:gap-5">
+            <div class="admin-card p-4 sm:p-5 rounded-2xl">
                 <h3 class="text-sm text-emerald-400 font-black uppercase border-b border-zinc-800 pb-2 mb-4">Керування Користувачами</h3>
                 
                 <div class="mb-4 bg-zinc-900 border border-zinc-800 p-4 rounded-xl">
@@ -7370,6 +7562,152 @@ ADMIN_HTML = """
             return sel.value || 'gemma-4-26b-a4b-it';
         }
 
+        let availableModelsCatalog = {{ ai_models_catalog_json|safe }};
+        let selectedFallbackModels = (typeof rawSettings !== 'undefined' && Array.isArray(rawSettings.ai_fallback_models))
+            ? [...rawSettings.ai_fallback_models]
+            : ['gemma-4-26b-a4b-it', 'gemini-3.5-flash-lite', 'gemma-4-31b-it', 'gemini-3.6-flash', 'deepseek-chat'];
+        let selectedRotationModels = (typeof rawSettings !== 'undefined' && Array.isArray(rawSettings.ai_rotation_models) && rawSettings.ai_rotation_models.length)
+            ? [...rawSettings.ai_rotation_models]
+            : ['gemini-3.5-flash-lite', 'gemma-4-26b-a4b-it'];
+
+        function _getModelLabel(modelId) {
+            const found = (availableModelsCatalog || []).find(m => m.id === modelId);
+            return found ? found.label : modelId;
+        }
+
+        function _buildCatalogOptionsHtml(catalog, includeDefaultOption = false, defaultText = '— Використовувати основну модель —') {
+            const groups = {};
+            (catalog || []).forEach(m => {
+                const g = m.group || 'Інші';
+                if (!groups[g]) groups[g] = [];
+                groups[g].push(m);
+            });
+            let html = includeDefaultOption ? `<option value="">${escapeHtml(defaultText)}</option>` : '';
+            Object.keys(groups).forEach(g => {
+                html += `<optgroup label="${escapeHtml(g)}">`;
+                groups[g].forEach(m => {
+                    const txt = m.label && m.label !== m.id ? `${m.label}` : m.id;
+                    html += `<option value="${escapeHtml(m.id)}">${escapeHtml(txt)}</option>`;
+                });
+                html += '</optgroup>';
+            });
+            return html;
+        }
+
+        function populateAllModelDropdowns(catalog = availableModelsCatalog) {
+            const pickerOpts = _buildCatalogOptionsHtml(catalog, false);
+            const fbPicker = document.getElementById('fallback-model-picker');
+            if (fbPicker) {
+                const prev = fbPicker.value;
+                fbPicker.innerHTML = pickerOpts;
+                if (prev && Array.from(fbPicker.options).some(o => o.value === prev)) fbPicker.value = prev;
+            }
+            const rotPicker = document.getElementById('rotation-model-picker');
+            if (rotPicker) {
+                const prev = rotPicker.value;
+                rotPicker.innerHTML = pickerOpts;
+                if (prev && Array.from(rotPicker.options).some(o => o.value === prev)) rotPicker.value = prev;
+            }
+            document.querySelectorAll('.ai-profile-model-select').forEach(sel => {
+                const savedVal = sel.dataset.savedModel !== undefined ? sel.dataset.savedModel : sel.value;
+                const isDesign = sel.id === 'setting-ai-design-model';
+                sel.innerHTML = _buildCatalogOptionsHtml(
+                    catalog,
+                    true,
+                    isDesign ? '— Основна модель (рекоменд. DeepSeek V4) —' : '— Використовувати основну модель —'
+                );
+                if (savedVal && !Array.from(sel.options).some(o => o.value === savedVal)) {
+                    const opt = document.createElement('option');
+                    opt.value = savedVal;
+                    opt.textContent = `${savedVal} (збережено)`;
+                    sel.appendChild(opt);
+                }
+                sel.value = savedVal || '';
+                delete sel.dataset.savedModel;
+            });
+        }
+
+        function renderFallbackModelsList() {
+            const box = document.getElementById('fallback-models-list');
+            if (!box) return;
+            if (!selectedFallbackModels.length) {
+                box.innerHTML = '<div class="text-[10px] text-zinc-500 text-center py-2 border border-dashed border-zinc-800 rounded-xl">Резервний список порожній (використаються стандартні запасні моделі)</div>';
+                return;
+            }
+            box.innerHTML = selectedFallbackModels.map((m, i) => `
+                <div class="flex items-center justify-between gap-2 bg-zinc-950 border border-zinc-800 rounded-xl px-2.5 py-1.5 text-[10px]">
+                    <div class="flex items-center gap-2 min-w-0">
+                        <span class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-black shrink-0">#${i + 1}</span>
+                        <div class="min-w-0">
+                            <div class="text-zinc-200 font-bold truncate">${escapeHtml(_getModelLabel(m))}</div>
+                            <div class="text-[9px] text-zinc-500 font-mono truncate">${escapeHtml(m)}</div>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                        <button type="button" onclick="moveFallbackModel(${i}, -1)" ${i === 0 ? 'disabled' : ''} class="w-6 h-6 rounded-lg bg-zinc-900 hover:bg-zinc-800 disabled:opacity-30 text-zinc-300"><i class="fas fa-arrow-up text-[9px]"></i></button>
+                        <button type="button" onclick="moveFallbackModel(${i}, 1)" ${i === selectedFallbackModels.length - 1 ? 'disabled' : ''} class="w-6 h-6 rounded-lg bg-zinc-900 hover:bg-zinc-800 disabled:opacity-30 text-zinc-300"><i class="fas fa-arrow-down text-[9px]"></i></button>
+                        <button type="button" onclick="removeFallbackModel(${i})" class="w-6 h-6 rounded-lg bg-red-950/50 hover:bg-red-900/50 text-red-400"><i class="fas fa-times text-[9px]"></i></button>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function addFallbackModel() {
+            const picker = document.getElementById('fallback-model-picker');
+            if (!picker || !picker.value) return;
+            const m = picker.value.trim();
+            if (!selectedFallbackModels.includes(m)) {
+                selectedFallbackModels.push(m);
+                renderFallbackModelsList();
+            } else {
+                showInstantToast('Ця модель уже є у резерві', true);
+            }
+        }
+
+        function removeFallbackModel(idx) {
+            selectedFallbackModels.splice(idx, 1);
+            renderFallbackModelsList();
+        }
+
+        function moveFallbackModel(idx, dir) {
+            const target = idx + dir;
+            if (target < 0 || target >= selectedFallbackModels.length) return;
+            const tmp = selectedFallbackModels[idx];
+            selectedFallbackModels[idx] = selectedFallbackModels[target];
+            selectedFallbackModels[target] = tmp;
+            renderFallbackModelsList();
+        }
+
+        function renderRotationModelsList() {
+            const box = document.getElementById('rotation-models-list');
+            if (!box) return;
+            if (!selectedRotationModels.length) {
+                box.innerHTML = '<span class="text-[10px] text-zinc-500">Додайте моделі зі списку нижче</span>';
+                return;
+            }
+            box.innerHTML = selectedRotationModels.map((m, i) => `
+                <span class="inline-flex items-center gap-1.5 bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 px-2.5 py-1 rounded-full text-[10px] font-bold">
+                    <span>${escapeHtml(m)}</span>
+                    <button type="button" onclick="removeRotationModel(${i})" class="text-emerald-300/70 hover:text-red-300"><i class="fas fa-times text-[9px]"></i></button>
+                </span>
+            `).join('');
+        }
+
+        function addRotationModel() {
+            const picker = document.getElementById('rotation-model-picker');
+            if (!picker || !picker.value) return;
+            const m = picker.value.trim();
+            if (!selectedRotationModels.includes(m)) {
+                selectedRotationModels.push(m);
+                renderRotationModelsList();
+            }
+        }
+
+        function removeRotationModel(idx) {
+            selectedRotationModels.splice(idx, 1);
+            renderRotationModelsList();
+        }
+
         function syncModelSelectorInitial() {
             const sel = document.getElementById('setting-gemini-model');
             const customInput = document.getElementById('setting-gemini-custom-model');
@@ -7385,6 +7723,9 @@ ADMIN_HTML = """
             sel.value = saved;
             if (customInput) customInput.value = '';
             toggleCustomModelInput();
+            populateAllModelDropdowns(availableModelsCatalog);
+            renderFallbackModelsList();
+            renderRotationModelsList();
             const cafeInp = document.getElementById('setting-cafe-name');
             if (cafeInp && rawSettings.cafe_name) cafeInp.value = rawSettings.cafe_name;
             updateAiUiLabels(!!rawSettings.gemini_enabled, saved);
@@ -7400,7 +7741,7 @@ ADMIN_HTML = """
                 : !!(typeof rawSettings !== 'undefined' && rawSettings.ai_rotation_enabled);
             if (btn) btn.classList.toggle('hidden', !enabled);
             if (btnLabel) {
-                const shortName = isRot ? 'Ротація' : (modelText.startsWith('gemma-4') ? 'Gemma 4' : (modelText.startsWith('gemini') ? 'Gemini' : 'AI'));
+                const shortName = isRot ? 'Ротація' : (modelText.startsWith('deepseek') ? 'DeepSeek' : (modelText.startsWith('gemma-4') ? 'Gemma 4' : (modelText.startsWith('gemini') ? 'Gemini' : 'AI')));
                 btnLabel.textContent = `AI Чат (${shortName})`;
             }
             if (badge) badge.textContent = isRot ? `Ротація: ${modelText}` : modelText;
@@ -7409,7 +7750,7 @@ ADMIN_HTML = """
         function showAiStatus(kind, htmlMessage) {
             const box = document.getElementById('ai-test-status');
             if (!box) return;
-            box.className = 'rounded-xl p-2.5 text-[10px] leading-relaxed border';
+            box.className = 'rounded-xl p-3 text-[11px] leading-relaxed border';
             if (kind === 'loading') box.classList.add('bg-indigo-500/10', 'border-indigo-500/30', 'text-indigo-200');
             else if (kind === 'ok') box.classList.add('bg-emerald-500/10', 'border-emerald-500/30', 'text-emerald-200');
             else box.classList.add('bg-red-500/10', 'border-red-500/30', 'text-red-200');
@@ -7426,6 +7767,7 @@ ADMIN_HTML = """
             socket.emit('admin_test_ai', {
                 gemini_model: model,
                 gemini_model_fallback: fallback,
+                ai_fallback_models: selectedFallbackModels,
                 api_keys: systemApiKeys
             });
         }
@@ -7433,7 +7775,7 @@ ADMIN_HTML = """
         function fetchAvailableModels() {
             const btn = document.getElementById('btn-fetch-models');
             if (btn) { btn.disabled = true; btn.classList.add('opacity-60'); }
-            showAiStatus('loading', '<i class="fas fa-spinner fa-spin mr-1"></i> Завантажую список моделей з Google AI Studio API...');
+            showAiStatus('loading', '<i class="fas fa-spinner fa-spin mr-1"></i> Завантажую список моделей з API...');
             socket.emit('admin_list_ai_models', { api_keys: systemApiKeys });
         }
 
@@ -7455,24 +7797,11 @@ ADMIN_HTML = """
                 showAiStatus('error', `<i class="fas fa-circle-xmark mr-1"></i> ${escapeHtml(data.msg)}`);
                 return;
             }
+            availableModelsCatalog = data.models || availableModelsCatalog;
             const sel = document.getElementById('setting-gemini-model');
             if (!sel) return;
             const prev = getSelectedModelValue();
-            const groups = {};
-            (data.models || []).forEach(m => {
-                const g = m.group || 'Інші';
-                if (!groups[g]) groups[g] = [];
-                groups[g].push(m);
-            });
-            let html = '';
-            Object.keys(groups).forEach(g => {
-                html += `<optgroup label="${escapeHtml(g)} (доступні вашому ключу)">`;
-                groups[g].forEach(m => {
-                    const extra = m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id;
-                    html += `<option value="${escapeHtml(m.id)}">${escapeHtml(extra)}</option>`;
-                });
-                html += '</optgroup>';
-            });
+            let html = _buildCatalogOptionsHtml(availableModelsCatalog, false);
             html += '<option value="custom">Власний Model ID...</option>';
             sel.innerHTML = html;
             if (Array.from(sel.options).some(opt => opt.value === prev)) {
@@ -7482,7 +7811,9 @@ ADMIN_HTML = """
                 sel.value = gemma4 ? gemma4.id : data.models[0].id;
             }
             toggleCustomModelInput();
-            showAiStatus('ok', `<i class="fas fa-check-circle mr-1"></i> Завантажено <strong>${(data.models || []).length}</strong> активних моделей із вашого API-ключа! Не забудьте натиснути «Зберегти конфігурацію».`);
+            populateAllModelDropdowns(availableModelsCatalog);
+            renderFallbackModelsList();
+            showAiStatus('ok', `<i class="fas fa-check-circle mr-1"></i> Завантажено <strong>${(data.models || []).length}</strong> активних моделей (включно з DeepSeek V4)! Не забудьте натиснути «Зберегти конфігурацію».`);
         });
 
         let _instantToastTimer = null;
@@ -7547,9 +7878,13 @@ ADMIN_HTML = """
                     if (el) el.checked = !!data[k];
                 }
             });
+            if (Array.isArray(data.ai_fallback_models)) {
+                selectedFallbackModels = [...data.ai_fallback_models];
+                renderFallbackModelsList();
+            }
             if (Array.isArray(data.ai_rotation_models)) {
-                const rotEl = document.getElementById('setting-ai-rotation-models');
-                if (rotEl && document.activeElement !== rotEl) rotEl.value = data.ai_rotation_models.join(', ');
+                selectedRotationModels = [...data.ai_rotation_models];
+                renderRotationModelsList();
             }
             if (data.gemini_model) {
                 const sel = document.getElementById('setting-gemini-model');
@@ -7580,10 +7915,9 @@ ADMIN_HTML = """
             const model = getSelectedModelValue();
             const fallback = document.getElementById('setting-gemini-fallback').checked;
             const rotEl = document.getElementById('setting-ai-rotation-enabled');
-            const rotModelsEl = document.getElementById('setting-ai-rotation-models');
             const rotationEnabled = rotEl ? !!rotEl.checked : false;
-            const rotationModels = rotModelsEl
-                ? rotModelsEl.value.split(',').map(s => s.trim()).filter(Boolean)
+            const rotationModels = selectedRotationModels.length
+                ? [...selectedRotationModels]
                 : ['gemini-3.5-flash-lite', 'gemma-4-26b-a4b-it'];
 
             const _val = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
@@ -7594,8 +7928,9 @@ ADMIN_HTML = """
                 gemini_enabled: enabled,
                 gemini_model: model,
                 gemini_model_fallback: fallback,
+                ai_fallback_models: [...selectedFallbackModels],
                 ai_rotation_enabled: rotationEnabled,
-                ai_rotation_models: rotationModels.length ? rotationModels : ['gemini-3.5-flash-lite', 'gemma-4-26b-a4b-it'],
+                ai_rotation_models: rotationModels,
                 api_keys: systemApiKeys,
                 gemini_autoreply: document.getElementById('setting-gemini-autoreply').checked,
                 gemini_access_menu: document.getElementById('gemini-acc-menu').checked,
